@@ -28,7 +28,7 @@ from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand, QgsVertexMarker
 
 from .wmm import WMM_NAME, WMM_VALID_UNTIL, decimal_year, declination
 from qgis.core import (
-    Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsDistanceArea,
+    Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
     QgsFeature, QgsFillSymbol, QgsGeometry, QgsLayoutExporter, QgsLayoutItemLabel, QgsLayoutItemMap,
     QgsLayoutItem, QgsLayoutItemMapGrid, QgsLayoutItemMarker, QgsLayoutItemPage, QgsLayoutItemPicture,
     QgsLayoutItemPolyline,
@@ -164,6 +164,11 @@ def nice_number(value):
         if step * power >= value:
             return step * power
     return 10 * power
+
+
+def wrap_longitude(lon):
+    # bring a longitude back into the range from -180 to 180
+    return (lon + 180.0) % 360.0 - 180.0
 
 
 def nice_floor(value):
@@ -371,27 +376,63 @@ class MgrsGridPlugin:
 
     # ---------- helpers ----------
     def view_in_wgs84(self):
+        # The view as a box of longitudes and latitudes. Longitudes are counted outwards from the middle
+        # of the view, so a view across the 180 degree meridian gives a box that runs past 180 or -180.
         canvas = self.iface.mapCanvas()
         to_wgs = QgsCoordinateTransform(canvas.mapSettings().destinationCrs(), self.wgs, QgsProject.instance())
-        r = to_wgs.transformBoundingBox(canvas.extent())
+        ext = canvas.extent()
+        middle = to_wgs.transform(ext.center()).x()
+        lons = []
+        lats = []
+        steps = 16
+        for i in range(steps + 1):
+            for j in range(steps + 1):
+                if 0 < i < steps and 0 < j < steps:
+                    continue        # points along the four edges are enough
+                point = QgsPointXY(ext.xMinimum() + ext.width() * i / steps,
+                                   ext.yMinimum() + ext.height() * j / steps)
+                try:
+                    place = to_wgs.transform(point)
+                except Exception:
+                    place = None        # a point outside the projection is left out
+                if place is None:
+                    continue
+                lon = place.x()
+                while lon - middle > 180:
+                    lon -= 360
+                while lon - middle < -180:
+                    lon += 360
+                lons.append(lon)
+                lats.append(place.y())
+        if not lons:
+            raise ValueError("the view cannot be placed on the globe")
+        west, east = min(lons), max(lons)
+        if east - west >= 360:
+            west, east = -180.0, 180.0
         # MGRS on UTM zones exists only between 80 S and 84 N
-        return QgsRectangle(max(r.xMinimum(), -180), max(r.yMinimum(), -80),
-                            min(r.xMaximum(), 180), min(r.yMaximum(), 84))
+        return QgsRectangle(west, max(min(lats), -80), east, min(max(lats), 84))
 
     def auto_spacing(self, view):
         # pick the smallest square size that gives at most about 30 squares across the view
-        da = QgsDistanceArea()
-        da.setSourceCrs(self.wgs, QgsProject.instance().transformContext())
-        da.setEllipsoid("WGS84")
         mid = (view.yMinimum() + view.yMaximum()) / 2
-        width = da.measureLine(QgsPointXY(view.xMinimum(), mid), QgsPointXY(view.xMaximum(), mid))
+        width = view.width() * 111320.0 * math.cos(math.radians(mid))
         for spacing in (100, 1000, 10000, 100000):
             if width / spacing <= 30:
                 return spacing
         return 100000
 
     def zone_strips(self, view):
-        # the part of each UTM zone (north and south separately) that the view covers
+        # the part of each grid zone (UTM zone and latitude band) that the view covers
+        south_edge, north_edge = view.yMinimum(), view.yMaximum()
+        if view.xMaximum() > 180:
+            # across the 180 degree meridian: one part on each side of it
+            parts = [QgsRectangle(view.xMinimum(), south_edge, 180, north_edge),
+                     QgsRectangle(-180, south_edge, view.xMaximum() - 360, north_edge)]
+        elif view.xMinimum() < -180:
+            parts = [QgsRectangle(view.xMinimum() + 360, south_edge, 180, north_edge),
+                     QgsRectangle(-180, south_edge, view.xMaximum(), north_edge)]
+        else:
+            parts = [view]
         pieces = {}
         for zone in range(1, 61):
             for band in BANDS:
@@ -399,22 +440,23 @@ class MgrsGridPlugin:
                 if lon is None:
                     continue
                 south, north = band_lat_limits(band)
-                rect = QgsRectangle(lon[0], south, lon[1], north)
-                if not rect.intersects(view):
-                    continue
-                rect = rect.intersect(view)
-                if rect.width() <= 0 or rect.height() <= 0:
-                    continue
-                key = (zone, band >= "N")
-                pieces.setdefault(key, []).append(QgsGeometry.fromRect(rect))
+                for part in parts:
+                    rect = QgsRectangle(lon[0], south, lon[1], north)
+                    if not rect.intersects(part):
+                        continue
+                    rect = rect.intersect(part)
+                    if rect.width() <= 0 or rect.height() <= 0:
+                        continue
+                    pieces.setdefault((zone, band), []).append(QgsGeometry.fromRect(rect))
         return {key: QgsGeometry.unaryUnion(geoms) for key, geoms in pieces.items()}
 
     def plan(self, view, spacing):
-        # the extent of each zone piece in its own UTM coordinates, and the number of squares
+        # the extent of each grid zone piece in its own UTM coordinates, and the number of squares
         project = QgsProject.instance()
         jobs = []
         total = 0
-        for (zone, north), strip in sorted(self.zone_strips(view).items()):
+        for (zone, band), strip in sorted(self.zone_strips(view).items()):
+            north = band >= "N"
             crs = utm_crs(zone, north)
             strip = strip.densifyByDistance(0.05)   # so that zone edges stay curved correctly
             strip.transform(QgsCoordinateTransform(self.wgs, crs, project))
@@ -424,7 +466,7 @@ class MgrsGridPlugin:
             nx = int(math.ceil((box.xMaximum() - e0) / spacing))
             ny = int(math.ceil((box.yMaximum() - n0) / spacing))
             total += nx * ny
-            jobs.append((zone, north, crs, strip, e0, n0, nx, ny))
+            jobs.append((zone, band, north, crs, strip, e0, n0, nx, ny))
         return jobs, total
 
     def remove_layers(self):
@@ -451,6 +493,7 @@ class MgrsGridPlugin:
     def set_utm_crs(self):
         try:
             centre = self.view_in_wgs84().center()
+            centre = QgsPointXY(wrap_longitude(centre.x()), centre.y())
         except Exception:
             self.message("Could not work out where the view is.", Qgis.MessageLevel.Warning)
             return
@@ -593,6 +636,7 @@ class MgrsGridPlugin:
         canvas = self.iface.mapCanvas()
         try:
             centre = self.view_in_wgs84().center()
+            centre = QgsPointXY(wrap_longitude(centre.x()), centre.y())
         except Exception:
             self.message("Could not work out where the view is.", Qgis.MessageLevel.Warning)
             return None
@@ -1146,13 +1190,12 @@ class MgrsGridPlugin:
         if not quiet:
             self.message("%d squares of %s." % (count, SPACING_NAMES[spacing]))
 
-    def build_cells(self, spacing, zone, north, crs, strip, e0, n0, nx, ny):
-        name = "MGRS %s, zone %d%s" % (SPACING_NAMES[spacing], zone, "N" if north else "S")
+    def build_cells(self, spacing, zone, band, north, crs, strip, e0, n0, nx, ny):
+        name = "MGRS %s, zone %d%s" % (SPACING_NAMES[spacing], zone, band)
         uri = ("Polygon?crs=%s&field=mgrs:string(20)&field=gzd:string(3)&field=sq100km:string(2)"
                "&field=easting:string(5)&field=northing:string(5)") % crs.authid()
         layer = QgsVectorLayer(uri, name, "memory")
         layer.setCustomProperty("mgrs_grid", "auto")
-        to_wgs = QgsCoordinateTransform(crs, self.wgs, QgsProject.instance())
         engine = QgsGeometry.createGeometryEngine(strip.constGet())
         engine.prepareGeometry()
         digits = 5 - int(round(math.log10(spacing)))   # 1 km squares use 2 digits each way
@@ -1164,14 +1207,13 @@ class MgrsGridPlugin:
                 n = n0 + j * spacing
                 cell = QgsGeometry.fromRect(QgsRectangle(e, n, e + spacing, n + spacing))
                 if not engine.contains(cell.constGet()):
-                    # square on a zone edge or on the edge of the view: cut it
+                    # square on the edge of a grid zone or of the view: cut it
                     if not engine.intersects(cell.constGet()):
                         continue
                     cell = cell.intersection(strip)
                     if cell.isEmpty() or cell.type() != Qgis.GeometryType.Polygon:
                         continue
-                centre = to_wgs.transform(cell.centroid().asPoint())
-                gzd = "%d%s" % (zone, band_letter(centre.y()))
+                gzd = "%d%s" % (zone, band)
                 square = square_id(zone, e, n)
                 east = str(int(e % 100000) // spacing).zfill(digits) if digits else ""
                 north_part = str(int(n % 100000) // spacing).zfill(digits) if digits else ""
@@ -1186,12 +1228,12 @@ class MgrsGridPlugin:
         layer.setRenderer(QgsSingleSymbolRenderer(symbol))
         return layer
 
-    def build_major_lines(self, spacing, zone, north, crs, strip, e0, n0, nx, ny):
+    def build_major_lines(self, spacing, zone, band, north, crs, strip, e0, n0, nx, ny):
         # heavier lines at the next size up, e.g. every 10 km on a 1 km grid
         if spacing >= 100000:
             return None
         major = spacing * 10
-        name = "MGRS %s lines, zone %d%s" % (SPACING_NAMES[major], zone, "N" if north else "S")
+        name = "MGRS %s lines, zone %d%s" % (SPACING_NAMES[major], zone, band)
         layer = QgsVectorLayer("MultiLineString?crs=%s" % crs.authid(), name, "memory")
         layer.setCustomProperty("mgrs_grid", "auto")
         box = strip.boundingBox()
@@ -1235,7 +1277,7 @@ class MgrsGridPlugin:
         digits = 5 - int(round(math.log10(spacing)))
 
         found = {"top": [], "left": [], "right": []}   # lists of (position along the edge, text, point)
-        for zone, north, crs, strip, e0, n0, nx, ny in jobs:
+        for zone, band, north, crs, strip, e0, n0, nx, ny in jobs:
             to_map = QgsCoordinateTransform(crs, map_crs, project)
             box = strip.boundingBox()
 
@@ -1299,6 +1341,7 @@ class MgrsGridPlugin:
 
         # the square name in the top left corner, taken from the middle of the view
         centre = view.center()
+        centre = QgsPointXY(wrap_longitude(centre.x()), centre.y())
         zone = zone_at(centre.x(), centre.y())
         crs = utm_crs(zone, centre.y() >= 0)
         utm = QgsCoordinateTransform(self.wgs, crs, project).transform(centre)

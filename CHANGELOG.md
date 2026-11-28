@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.2
+- Fixed: no usable grid was drawn in a view across the 180 degree meridian.
+- Fixed: squares lying across the boundary between two latitude bands (for example 64° N between bands V and W) are now cut at the boundary and carry the correct grid zone designation on each side.
+- Grid layers are now named by grid zone, for example "zone 34V".
+- Tested with a traverse of 41 places around the world in three projections and three zoom levels.
+
 ## 1.7.1
 - NATO style: the north diagram now gives the angle between neighbouring norths.
 - NATO style: the grid zone designation and the 100 km square are stated once, in the grid reference box.
