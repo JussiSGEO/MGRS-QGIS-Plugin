@@ -54,7 +54,7 @@ Notes
 -----
 Coverage is 80 S to 84 N. The polar regions (UPS) are not drawn.
 Square letters follow the modern WGS84 lettering scheme.
-Requires QGIS 3.28 or newer.
+Requires QGIS 3.40 or newer.
 
 Developer
 ---------

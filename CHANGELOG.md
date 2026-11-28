@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5
+- Code tidied for the QGIS plugin repository: enum references written in the fully scoped form that Qt 6 and QGIS 4 require, and a clean result from the Bandit, detect-secrets and Flake8 checks.
+- The minimum QGIS version is now 3.40.
+- Licensed under the GNU General Public License, version 2 or later.
+
 ## 1.4
 - The print layout marks a reference point automatically: a red circle on a grid line crossing near the lower left corner, with its full MGRS coordinate in the legend. A point of your own can be typed instead.
 - Added the 1:15 000 scale.

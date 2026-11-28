@@ -18,9 +18,9 @@ import os
 import re
 
 from qgis.PyQt.QtCore import Qt, QRectF, QSizeF, QTimer
-from qgis.PyQt.QtGui import QColor, QFont, QIcon
+from qgis.PyQt.QtGui import QAction, QColor, QFont, QIcon
 from qgis.PyQt.QtWidgets import (
-    QAction, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QInputDialog, QLineEdit, QMenu, QToolButton,
 )
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand, QgsVertexMarker
@@ -29,10 +29,9 @@ from qgis.core import (
     QgsFeature, QgsFillSymbol, QgsGeometry, QgsLayoutExporter, QgsLayoutItemLabel, QgsLayoutItemMap,
     QgsLayoutItem, QgsLayoutItemMapGrid, QgsLayoutItemMarker, QgsLayoutItemPage, QgsLayoutItemPicture,
     QgsLayoutItemScaleBar, QgsLayoutPoint, QgsLineSymbol, QgsMarkerSymbol, QgsNullSymbolRenderer,
-    QgsPrintLayout, QgsSimpleMarkerSymbolLayer, QgsUnitTypes,
+    QgsPrintLayout, QgsSimpleMarkerSymbolLayer,
     QgsPalLayerSettings, QgsPointXY, QgsProject, QgsRectangle, QgsRuleBasedLabeling,
     QgsSingleSymbolRenderer, QgsTextBackgroundSettings, QgsTextFormat, QgsVectorLayer,
-    QgsWkbTypes,
 )
 
 BANDS = "CDEFGHJKLMNPQRSTUVWX"            # latitude bands, 8 degrees each from 80 S
@@ -144,6 +143,11 @@ def from_mgrs(text, project):
     while n < lowest:
         n += 2000000
     return zone, north, band, e, n, size
+
+
+def colour_text(colour):
+    # a QColor written the way symbol properties expect it: red,green,blue,alpha
+    return "%d,%d,%d,%d" % (colour.red(), colour.green(), colour.blue(), colour.alpha())
 
 
 def nice_number(value):
@@ -300,10 +304,7 @@ class MgrsGridPlugin:
         self.iface.mapCanvas().extentsChanged.connect(self.on_extent_changed)
 
     def unload(self):
-        try:
-            self.iface.mapCanvas().extentsChanged.disconnect(self.on_extent_changed)
-        except Exception:
-            pass
+        self.iface.mapCanvas().extentsChanged.disconnect(self.on_extent_changed)
         self.timer.stop()
         self.iface.mapCanvas().unsetMapTool(self.pick_tool)
         self.clear_marker()
@@ -313,7 +314,7 @@ class MgrsGridPlugin:
             self.iface.removeToolBarIcon(action)
             self.iface.removePluginMenu("MGRS Grid", action)
 
-    def message(self, text, level=Qgis.Info):
+    def message(self, text, level=Qgis.MessageLevel.Info):
         self.iface.messageBar().pushMessage("MGRS Grid", text, level=level, duration=6)
 
     # ---------- following the view ----------
@@ -406,7 +407,7 @@ class MgrsGridPlugin:
         try:
             centre = self.view_in_wgs84().center()
         except Exception:
-            self.message("Could not work out where the view is.", Qgis.Warning)
+            self.message("Could not work out where the view is.", Qgis.MessageLevel.Warning)
             return
         zone = zone_at(centre.x(), centre.y())
         crs = utm_crs(zone, centre.y() >= 0)
@@ -428,7 +429,7 @@ class MgrsGridPlugin:
     def pick(self, map_point):
         text = self.mgrs_at(map_point)
         if text is None:
-            self.message("This point is outside the area covered by MGRS on UTM zones.", Qgis.Warning)
+            self.message("This point is outside the area covered by MGRS on UTM zones.", Qgis.MessageLevel.Warning)
             return
         QApplication.clipboard().setText(text)
         self.show_marker(map_point, None)
@@ -446,7 +447,7 @@ class MgrsGridPlugin:
         try:
             zone, north, band, e, n, size = from_mgrs(text, project)
         except ValueError as error:
-            self.message(str(error), Qgis.Warning)
+            self.message(str(error), Qgis.MessageLevel.Warning)
             return
         crs = utm_crs(zone, north)
         middle = QgsPointXY(e + size / 2.0, n + size / 2.0)
@@ -456,7 +457,7 @@ class MgrsGridPlugin:
         south, top = band_lat_limits(band)
         west, east = zone_lon_limits(zone, band)
         if lat < south - 1 or lat > top + 1 or where.x() < west - 0.5 or where.x() > east + 0.5:
-            self.message("That square does not exist in band %s of zone %d." % (band, zone), Qgis.Warning)
+            self.message("That square does not exist in band %s of zone %d." % (band, zone), Qgis.MessageLevel.Warning)
             return
         self.last_goto = " ".join(text.upper().split())
         canvas = self.iface.mapCanvas()
@@ -478,12 +479,12 @@ class MgrsGridPlugin:
         canvas = self.iface.mapCanvas()
         self.marker = QgsVertexMarker(canvas)
         self.marker.setCenter(map_point)
-        self.marker.setIconType(QgsVertexMarker.ICON_CROSS)
+        self.marker.setIconType(QgsVertexMarker.IconType.ICON_CROSS)
         self.marker.setColor(QColor(235, 140, 0))
         self.marker.setIconSize(20)
         self.marker.setPenWidth(3)
         if square is not None:
-            self.square_band = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
+            self.square_band = QgsRubberBand(canvas, Qgis.GeometryType.Polygon)
             self.square_band.setToGeometry(square, None)
             self.square_band.setColor(QColor(235, 140, 0))
             self.square_band.setFillColor(QColor(242, 182, 50, 55))
@@ -542,7 +543,7 @@ class MgrsGridPlugin:
         try:
             centre = self.view_in_wgs84().center()
         except Exception:
-            self.message("Could not work out where the view is.", Qgis.Warning)
+            self.message("Could not work out where the view is.", Qgis.MessageLevel.Warning)
             return None
         # the map is drawn in the UTM zone of the middle of the view, so the grid is straight
         zone = zone_at(centre.x(), centre.y())
@@ -555,7 +556,8 @@ class MgrsGridPlugin:
         layout = QgsPrintLayout(project)
         layout.initializeDefaults()
         page = layout.pageCollection().page(0)
-        page.setPageSize(paper, QgsLayoutItemPage.Landscape if landscape else QgsLayoutItemPage.Portrait)
+        orientation = QgsLayoutItemPage.Orientation.Landscape if landscape else QgsLayoutItemPage.Orientation.Portrait
+        page.setPageSize(paper, orientation)
         page_w = page.pageSize().width()
         page_h = page.pageSize().height()
         layout.renderContext().setDpi(dpi)
@@ -579,7 +581,7 @@ class MgrsGridPlugin:
                     break
         if map_w / 1000.0 * scale / spacing > 250:
             self.message("%s squares are too small to print at %s. Choose larger squares or a larger scale."
-                         % (SPACING_NAMES[spacing], scale_text(scale)), Qgis.Warning)
+                         % (SPACING_NAMES[spacing], scale_text(scale)), Qgis.MessageLevel.Warning)
             return None
         half_w = map_w / 1000.0 * scale / 2
         half_h = map_h / 1000.0 * scale / 2
@@ -608,13 +610,13 @@ class MgrsGridPlugin:
         grid = QgsLayoutItemMapGrid("MGRS", map_item)
         map_item.grids().addGrid(grid)
         grid.setCrs(crs)
-        grid.setUnits(QgsLayoutItemMapGrid.MapUnit)
+        grid.setUnits(QgsLayoutItemMapGrid.GridUnit.MapUnit)
         grid.setIntervalX(spacing)
         grid.setIntervalY(spacing)
-        grid.setStyle(QgsLayoutItemMapGrid.Solid)
+        grid.setStyle(QgsLayoutItemMapGrid.GridStyle.Solid)
         grid.setLineSymbol(QgsLineSymbol.createSimple({"color": "20,40,90,190", "width": "0.25"}))
         grid.setAnnotationEnabled(True)
-        grid.setAnnotationFormat(QgsLayoutItemMapGrid.CustomFormat)
+        grid.setAnnotationFormat(QgsLayoutItemMapGrid.AnnotationFormat.CustomFormat)
         grid.setAnnotationExpression(expression)
         font = QFont()
         font.setBold(True)
@@ -624,21 +626,21 @@ class MgrsGridPlugin:
         text_format.setColor(NAVY)
         grid.setAnnotationTextFormat(text_format)
         grid.setAnnotationFrameDistance(1.2)
-        for side in (QgsLayoutItemMapGrid.Left, QgsLayoutItemMapGrid.Top):
-            grid.setAnnotationPosition(QgsLayoutItemMapGrid.OutsideMapFrame, side)
-            grid.setAnnotationDirection(QgsLayoutItemMapGrid.Horizontal, side)
-        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.LatitudeOnly, QgsLayoutItemMapGrid.Left)
-        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.LongitudeOnly, QgsLayoutItemMapGrid.Top)
-        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.HideAll, QgsLayoutItemMapGrid.Right)
-        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.HideAll, QgsLayoutItemMapGrid.Bottom)
+        for side in (QgsLayoutItemMapGrid.BorderSide.Left, QgsLayoutItemMapGrid.BorderSide.Top):
+            grid.setAnnotationPosition(QgsLayoutItemMapGrid.AnnotationPosition.OutsideMapFrame, side)
+            grid.setAnnotationDirection(QgsLayoutItemMapGrid.AnnotationDirection.Horizontal, side)
+        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.DisplayMode.LatitudeOnly, QgsLayoutItemMapGrid.BorderSide.Left)
+        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.DisplayMode.LongitudeOnly, QgsLayoutItemMapGrid.BorderSide.Top)
+        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.DisplayMode.HideAll, QgsLayoutItemMapGrid.BorderSide.Right)
+        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.DisplayMode.HideAll, QgsLayoutItemMapGrid.BorderSide.Bottom)
         if spacing < 100000:
             heavy = QgsLayoutItemMapGrid("MGRS heavy lines", map_item)
             map_item.grids().addGrid(heavy)
             heavy.setCrs(crs)
-            heavy.setUnits(QgsLayoutItemMapGrid.MapUnit)
+            heavy.setUnits(QgsLayoutItemMapGrid.GridUnit.MapUnit)
             heavy.setIntervalX(spacing * 10)
             heavy.setIntervalY(spacing * 10)
-            heavy.setStyle(QgsLayoutItemMapGrid.Solid)
+            heavy.setStyle(QgsLayoutItemMapGrid.GridStyle.Solid)
             heavy.setLineSymbol(QgsLineSymbol.createSimple({"color": "20,40,90,240", "width": "0.6"}))
 
         # the reference point: a red circle on the map with its coordinate in the legend.
@@ -650,7 +652,7 @@ class MgrsGridPlugin:
             try:
                 r_zone, r_north, r_band, r_e, r_n, r_size = from_mgrs(reference, project)
             except ValueError as error:
-                self.message("Reference point: %s" % error, Qgis.Warning)
+                self.message("Reference point: %s" % error, Qgis.MessageLevel.Warning)
                 return None
             spot = QgsPointXY(r_e + r_size / 2.0, r_n + r_size / 2.0)
             spot = QgsCoordinateTransform(utm_crs(r_zone, r_north), crs, project).transform(spot)
@@ -678,14 +680,14 @@ class MgrsGridPlugin:
             marker = QgsLayoutItemMarker(layout)
             marker.setSymbol(symbol)
             layout.addLayoutItem(marker)
-            marker.setReferencePoint(QgsLayoutItem.Middle)
+            marker.setReferencePoint(QgsLayoutItem.ReferencePoint.Middle)
             marker.attemptMove(QgsLayoutPoint(map_x + (spot.x() - extent.xMinimum()) / scale * 1000.0,
                                               map_y + (extent.yMaximum() - spot.y()) / scale * 1000.0,
-                                              QgsUnitTypes.LayoutMillimeters))
+                                              Qgis.LayoutUnit.Millimeters))
         else:
             reference_text = ""
             if reference.strip():
-                self.message("The reference point is outside the sheet, so it was left out.", Qgis.Warning)
+                self.message("The reference point is outside the sheet, so it was left out.", Qgis.MessageLevel.Warning)
 
         if legend:
             # which grid zone and 100 km squares the sheet covers
@@ -710,7 +712,8 @@ class MgrsGridPlugin:
             heavy_note = ", heavy lines every %s" % SPACING_NAMES[spacing * 10] if spacing < 100000 else ""
             lines = [
                 "Scale %s   |   MGRS grid, %s squares%s" % (scale_text(scale), SPACING_NAMES[spacing], heavy_note),
-                "Grid zone designation %s   |   100 km square%s %s" % (zones, "s" if len(squares) > 1 else "", ", ".join(squares)),
+                "Grid zone designation %s   |   100 km square%s %s"
+                % (zones, "s" if len(squares) > 1 else "", ", ".join(squares)),
                 "%s (%s)   |   Grid north is up" % (crs.description(), crs.authid()),
             ]
             if reference_text:
@@ -724,11 +727,11 @@ class MgrsGridPlugin:
             bar.setStyle("Single Box")
             bar.setLinkedMap(map_item)
             if segment >= 1000:
-                bar.setUnits(QgsUnitTypes.DistanceKilometers)
+                bar.setUnits(Qgis.DistanceUnit.Kilometers)
                 bar.setUnitsPerSegment(segment / 1000.0)
                 bar.setUnitLabel("km")
             else:
-                bar.setUnits(QgsUnitTypes.DistanceMeters)
+                bar.setUnits(Qgis.DistanceUnit.Meters)
                 bar.setUnitsPerSegment(segment)
                 bar.setUnitLabel("m")
             bar.setNumberOfSegments(2)
@@ -736,7 +739,7 @@ class MgrsGridPlugin:
             bar.setHeight(2.2)
             bar.update()
             layout.addLayoutItem(bar)
-            bar.attemptMove(QgsLayoutPoint(map_x + map_w * 0.64, strip_y + 4, QgsUnitTypes.LayoutMillimeters))
+            bar.attemptMove(QgsLayoutPoint(map_x + map_w * 0.64, strip_y + 4, Qgis.LayoutUnit.Millimeters))
 
             arrow = QgsLayoutItemPicture(layout)
             arrow.setPicturePath(":/images/north_arrows/layout_default_north_arrow.svg")
@@ -758,10 +761,10 @@ class MgrsGridPlugin:
             settings = QgsLayoutExporter.PdfExportSettings()
             settings.dpi = dpi
             result = QgsLayoutExporter(layout).exportToPdf(pdf_path, settings)
-            if result == QgsLayoutExporter.Success:
+            if result == QgsLayoutExporter.ExportResult.Success:
                 self.message("Saved %s" % pdf_path)
             else:
-                self.message("The PDF could not be saved.", Qgis.Warning)
+                self.message("The PDF could not be saved.", Qgis.MessageLevel.Warning)
         return layout
 
     # ---------- the grid ----------
@@ -786,19 +789,20 @@ class MgrsGridPlugin:
             view = self.view_in_wgs84()
         except Exception:
             if not quiet:
-                self.message("Could not work out where the view is.", Qgis.Warning)
+                self.message("Could not work out where the view is.", Qgis.MessageLevel.Warning)
             return
         if view.width() <= 0 or view.height() <= 0:
             if not quiet:
-                self.message("The view is outside the area covered by MGRS on UTM zones.", Qgis.Warning)
+                self.message("The view is outside the area covered by MGRS on UTM zones.", Qgis.MessageLevel.Warning)
             return
 
         spacing = self.spacing or self.auto_spacing(view)
         jobs, total = self.plan(view, spacing)
         if total > MAX_CELLS:
             if not quiet:
-                self.message("%s squares would need about %d squares in this view. Zoom in or choose a larger square size."
-                             % (SPACING_NAMES[spacing], total), Qgis.Warning)
+                self.message("%s squares would need about %d squares in this view. "
+                             "Zoom in or choose a larger square size."
+                             % (SPACING_NAMES[spacing], total), Qgis.MessageLevel.Warning)
                 return
             # while following the view, fall back to the automatic size instead of complaining
             spacing = self.auto_spacing(view)
@@ -850,7 +854,7 @@ class MgrsGridPlugin:
                     if not engine.intersects(cell.constGet()):
                         continue
                     cell = cell.intersection(strip)
-                    if cell.isEmpty() or cell.type() != QgsWkbTypes.PolygonGeometry:
+                    if cell.isEmpty() or cell.type() != Qgis.GeometryType.Polygon:
                         continue
                 centre = to_wgs.transform(cell.centroid().asPoint())
                 gzd = "%d%s" % (zone, band_letter(centre.y()))
@@ -889,7 +893,7 @@ class MgrsGridPlugin:
         features = []
         for points in lines:
             geom = QgsGeometry.fromPolylineXY(points).intersection(strip)
-            if geom.isEmpty() or geom.type() != QgsWkbTypes.LineGeometry:
+            if geom.isEmpty() or geom.type() != Qgis.GeometryType.Line:
                 continue
             geom.convertToMultiType()
             feature = QgsFeature()
@@ -924,7 +928,7 @@ class MgrsGridPlugin:
             def crossing(points, edges):
                 # where the centre line of a column or row meets an edge of the view
                 line = QgsGeometry.fromPolylineXY(points).intersection(strip)
-                if line.isEmpty() or line.type() != QgsWkbTypes.LineGeometry:
+                if line.isEmpty() or line.type() != Qgis.GeometryType.Line:
                     return None, None
                 line = line.densifyByCount(20)
                 line.transform(to_map)
@@ -995,7 +999,8 @@ class MgrsGridPlugin:
         rule = QgsRuleBasedLabeling.Rule(self.label_settings(NAVY, QColor(255, 255, 255, 225), QColor(20, 40, 90, 110)))
         rule.setFilterExpression("\"edge\" <> 'corner'")
         root.appendChild(rule)
-        rule = QgsRuleBasedLabeling.Rule(self.label_settings(QColor(255, 255, 255), QColor(20, 40, 90, 235), QColor(20, 40, 90, 235)))
+        dark = QColor(20, 40, 90, 235)
+        rule = QgsRuleBasedLabeling.Rule(self.label_settings(QColor(255, 255, 255), dark, dark))
         rule.setFilterExpression("\"edge\" = 'corner'")
         root.appendChild(rule)
         layer.setLabeling(QgsRuleBasedLabeling(root))
@@ -1015,13 +1020,12 @@ class MgrsGridPlugin:
         text.setColor(text_colour)
         background = QgsTextBackgroundSettings()
         background.setEnabled(True)
-        background.setType(QgsTextBackgroundSettings.ShapeRectangle)
-        background.setSizeType(QgsTextBackgroundSettings.SizeBuffer)
+        background.setType(QgsTextBackgroundSettings.ShapeType.ShapeRectangle)
+        background.setSizeType(QgsTextBackgroundSettings.SizeType.SizeBuffer)
         background.setSize(QSizeF(1.1, 0.5))
         background.setRadii(QSizeF(1.0, 1.0))
-        background.setFillColor(fill_colour)
-        background.setStrokeColor(stroke_colour)
-        background.setStrokeWidth(0.12)
+        background.setFillSymbol(QgsFillSymbol.createSimple({
+            "color": colour_text(fill_colour), "outline_color": colour_text(stroke_colour), "outline_width": "0.12"}))
         text.setBackground(background)
         settings.setFormat(text)
         return settings

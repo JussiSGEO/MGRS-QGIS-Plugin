@@ -16,9 +16,9 @@ The plugin adds four buttons to the QGIS toolbar.
 
 ## Installation
 
-Download the latest zip file from the [dist](dist) folder of this repository; the current one is [mgrs_grid_1.4.zip](dist/mgrs_grid_1.4.zip). In QGIS, open Plugins > Manage and Install Plugins > Install from ZIP, select the file and press Install Plugin.
+Download the latest zip file from the [dist](dist) folder of this repository; the current one is [mgrs_grid_1.5.zip](dist/mgrs_grid_1.5.zip). In QGIS, open Plugins > Manage and Install Plugins > Install from ZIP, select the file and press Install Plugin.
 
-The plugin needs QGIS 3.28 or newer and nothing else.
+The plugin needs QGIS 3.40 or newer and nothing else.
 
 ## Good to know
 
