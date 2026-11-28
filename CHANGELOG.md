@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.0
+- New level above the 100 km squares: when the view is wider than about 3000 km, the grid zones (6° by 8°) are drawn with their designations, down to a view of the whole globe. Also available as "Grid zones only" in the menu.
+- A grid layer that is switched off in the layer list now stays off when the grid is redrawn.
+- Grid layers are kept and refilled while panning instead of being removed and added again, which is faster and keeps the layer list steady.
+- Fixed: an old grid could stay on screen after zooming out too far.
+
 ## 1.7.2
 - Fixed: no usable grid was drawn in a view across the 180 degree meridian.
 - Fixed: squares lying across the boundary between two latitude bands (for example 64° N between bands V and W) are now cut at the boundary and carry the correct grid zone designation on each side.

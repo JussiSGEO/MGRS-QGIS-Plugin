@@ -13,9 +13,13 @@ Use
 Click the icon to draw a grid with an automatically chosen square size.
 The small arrow next to it opens a menu:
   - 100 m, 1 km, 10 km or 100 km squares
+  - Grid zones only: the 6 by 8 degree grid zones with their designations
   - Follow the view: redraw the grid as you pan and zoom (on by default)
   - Set project CRS to the UTM zone of this view: makes the grid sit straight
   - Remove the grid
+
+With the automatic size, views wider than about 3000 km show the grid zones instead of
+squares. A grid layer that you switch off in the layer list stays off while you move.
 
 The grid is temporary. To keep one, untick Follow the view, then right-click the
 grid layer and choose Export > Save Features As.

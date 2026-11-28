@@ -6,7 +6,7 @@ A QGIS plugin that draws a Military Grid Reference System (MGRS) grid over the c
 
 The plugin adds four buttons to the QGIS toolbar.
 
-**MGRS grid** draws a grid over whatever the map shows and keeps it up to date as you pan and zoom. The square size is chosen from the zoom level, or you can fix it at 100 m, 1 km, 10 km or 100 km from the menu beside the button. Easting numbers sit on the grid lines along the top edge of the view and northing numbers along the left edge, and the name of the 100 km square is shown in the corner. Lines at the next size up are drawn heavier. Every square carries its MGRS reference as an attribute.
+**MGRS grid** draws a grid over whatever the map shows and keeps it up to date as you pan and zoom. The square size is chosen from the zoom level, or you can fix it at 100 m, 1 km, 10 km or 100 km from the menu beside the button. When the view is wider than about 3000 km, the plugin draws the grid zones with their designations instead, so the grid stays readable out to a view of the whole globe. Easting numbers sit on the grid lines along the top edge of the view and northing numbers along the left edge, and the name of the 100 km square is shown in the corner. Lines at the next size up are drawn heavier. Every square carries its MGRS reference as an attribute.
 
 **Read MGRS coordinate** gives the coordinate of a clicked point to 1 m and copies it to the clipboard. While the tool is active, the status bar shows the coordinate under the mouse.
 
@@ -28,7 +28,7 @@ The model describes the main field of the Earth. Local magnetic anomalies, which
 
 ## Installation
 
-Download the latest zip file from the [dist](dist) folder of this repository; the current one is [mgrs_grid_1.7.2.zip](dist/mgrs_grid_1.7.2.zip). In QGIS, open Plugins > Manage and Install Plugins > Install from ZIP, select the file and press Install Plugin.
+Download the latest zip file from the [dist](dist) folder of this repository; the current one is [mgrs_grid_1.8.0.zip](dist/mgrs_grid_1.8.0.zip). In QGIS, open Plugins > Manage and Install Plugins > Install from ZIP, select the file and press Install Plugin.
 
 The plugin needs QGIS 3.40 or newer and nothing else. It works in QGIS 3 and in QGIS 4, and has been tested on QGIS 3.44 and QGIS 4.0.
 

@@ -35,13 +35,15 @@ from qgis.core import (
     QgsLayoutItemScaleBar, QgsLayoutPoint, QgsLineSymbol, QgsMarkerSymbol, QgsNullSymbolRenderer,
     QgsPrintLayout, QgsSimpleMarkerSymbolLayer,
     QgsPalLayerSettings, QgsPointXY, QgsProject, QgsRectangle, QgsRuleBasedLabeling,
-    QgsSingleSymbolRenderer, QgsTextBackgroundSettings, QgsTextFormat, QgsVectorLayer,
+    QgsSingleSymbolRenderer, QgsTextBackgroundSettings, QgsTextBufferSettings, QgsTextFormat, QgsVectorLayer,
+    QgsVectorLayerSimpleLabeling,
 )
 
 BANDS = "CDEFGHJKLMNPQRSTUVWX"            # latitude bands, 8 degrees each from 80 S
 ROW_LETTERS = "ABCDEFGHJKLMNPQRSTUV"       # 100 km rows, repeat every 2000 km
 COL_LETTERS = ["ABCDEFGH", "JKLMNPQR", "STUVWXYZ"]  # 100 km columns, repeat every 3 zones
 SPACING_NAMES = {100: "100 m", 1000: "1 km", 10000: "10 km", 100000: "100 km"}
+ZONES_ONLY = 1000000     # stands for "grid zones only", the level above 100 km squares
 MAX_CELLS = 20000                          # refuse to build more squares than this
 GROUP_NAME = "MGRS grid"
 NAVY = QColor(20, 40, 90)
@@ -286,6 +288,7 @@ class MgrsGridPlugin:
         self.active = False      # True while a grid is switched on
         self.busy = False
         self.last_key = None
+        self.visible = {}        # layer kind -> ticked or not, kept across redraws
         self.marker = None
         self.square_band = None
         self.last_goto = ""
@@ -303,6 +306,8 @@ class MgrsGridPlugin:
         for spacing in (100, 1000, 10000, 100000):
             item = self.menu.addAction("%s squares" % SPACING_NAMES[spacing])
             item.triggered.connect(lambda checked=False, s=spacing: self.make_grid(s))
+        item = self.menu.addAction("Grid zones only")
+        item.triggered.connect(lambda checked=False: self.make_grid(ZONES_ONLY))
         self.menu.addSeparator()
         self.follow_action = self.menu.addAction("Follow the view")
         self.follow_action.setCheckable(True)
@@ -379,9 +384,36 @@ class MgrsGridPlugin:
         # The view as a box of longitudes and latitudes. Longitudes are counted outwards from the middle
         # of the view, so a view across the 180 degree meridian gives a box that runs past 180 or -180.
         canvas = self.iface.mapCanvas()
-        to_wgs = QgsCoordinateTransform(canvas.mapSettings().destinationCrs(), self.wgs, QgsProject.instance())
+        project = QgsProject.instance()
+        map_crs = canvas.mapSettings().destinationCrs()
+        to_wgs = QgsCoordinateTransform(map_crs, self.wgs, project)
+        to_map = QgsCoordinateTransform(self.wgs, map_crs, project)
+        whole_world = QgsRectangle(-180.0, -80.0, 180.0, 84.0)
         ext = canvas.extent()
-        middle = to_wgs.transform(ext.center()).x()
+        tolerance = max(ext.width(), ext.height()) * 0.02
+        # maps in plain longitude and latitude or in a Mercator projection simply repeat sideways,
+        # so a point past 180 degrees is still a real place there
+        repeats = map_crs.isGeographic() or map_crs.projectionAcronym() in ("merc", "eqc", "mill")
+
+        def on_the_globe(point):
+            # the longitude and latitude of a map point, or None where the projection does not reach
+            try:
+                place = to_wgs.transform(point)
+                back = to_map.transform(place)
+            except Exception:
+                return None
+            if not (math.isfinite(place.x()) and math.isfinite(place.y())) or abs(place.y()) > 90:
+                return None
+            if repeats:
+                return place
+            if abs(back.x() - point.x()) > tolerance or abs(back.y() - point.y()) > tolerance:
+                return None
+            return place
+
+        centre = on_the_globe(ext.center())
+        if centre is None:
+            return whole_world
+        middle = centre.x()
         lons = []
         lats = []
         steps = 16
@@ -389,14 +421,10 @@ class MgrsGridPlugin:
             for j in range(steps + 1):
                 if 0 < i < steps and 0 < j < steps:
                     continue        # points along the four edges are enough
-                point = QgsPointXY(ext.xMinimum() + ext.width() * i / steps,
-                                   ext.yMinimum() + ext.height() * j / steps)
-                try:
-                    place = to_wgs.transform(point)
-                except Exception:
-                    place = None        # a point outside the projection is left out
+                place = on_the_globe(QgsPointXY(ext.xMinimum() + ext.width() * i / steps,
+                                                ext.yMinimum() + ext.height() * j / steps))
                 if place is None:
-                    continue
+                    return whole_world      # the view reaches beyond the edge of the map projection
                 lon = place.x()
                 while lon - middle > 180:
                     lon -= 360
@@ -404,11 +432,13 @@ class MgrsGridPlugin:
                     lon += 360
                 lons.append(lon)
                 lats.append(place.y())
-        if not lons:
-            raise ValueError("the view cannot be placed on the globe")
         west, east = min(lons), max(lons)
         if east - west >= 360:
-            west, east = -180.0, 180.0
+            return whole_world
+        # keep the middle of the box between -180 and 180
+        turns = math.floor(((west + east) / 2.0 + 180.0) / 360.0) * 360.0
+        west -= turns
+        east -= turns
         # MGRS on UTM zones exists only between 80 S and 84 N
         return QgsRectangle(west, max(min(lats), -80), east, min(max(lats), 84))
 
@@ -416,10 +446,11 @@ class MgrsGridPlugin:
         # pick the smallest square size that gives at most about 30 squares across the view
         mid = (view.yMinimum() + view.yMaximum()) / 2
         width = view.width() * 111320.0 * math.cos(math.radians(mid))
+        height = view.height() * 111320.0
         for spacing in (100, 1000, 10000, 100000):
-            if width / spacing <= 30:
+            if max(width, height) / spacing <= 30:
                 return spacing
-        return 100000
+        return ZONES_ONLY       # wider than 3000 km: 100 km squares would be too small to read
 
     def zone_strips(self, view):
         # the part of each grid zone (UTM zone and latitude band) that the view covers
@@ -471,8 +502,60 @@ class MgrsGridPlugin:
 
     def remove_layers(self):
         project = QgsProject.instance()
+        root = project.layerTreeRoot()
+        seen = {}
         for layer in list(project.mapLayers().values()):
             if layer.customProperty("mgrs_grid") == "auto" and layer.providerType() == "memory":
+                # note whether this kind of layer was ticked, so that the next redraw keeps it that way
+                node = root.findLayer(layer.id())
+                kind = layer.customProperty("mgrs_kind")
+                if node is not None and kind:
+                    seen[kind] = seen.get(kind, True) and node.itemVisibilityChecked()
+                project.removeMapLayer(layer.id())
+        self.visible.update(seen)
+
+    def add_layer(self, group, layer, kind, on_top):
+        # put a grid layer into the group, ticked or not as the user last left that kind of layer
+        layer.setCustomProperty("mgrs_kind", kind)
+        QgsProject.instance().addMapLayer(layer, False)
+        node = group.insertLayer(0, layer) if on_top else group.addLayer(layer)
+        if node is not None and not self.visible.get(kind, True):
+            node.setItemVisibilityChecked(False)
+
+    def put_layer(self, group, key, layer, kind, on_top, used):
+        # Show a freshly built grid layer. If a layer for the same thing is already in the project,
+        # only its contents are replaced, which keeps the layer list steady and the user's ticks intact.
+        project = QgsProject.instance()
+        used.add(key)
+        old = None
+        for candidate in project.mapLayers().values():
+            if candidate.customProperty("mgrs_grid") == "auto" and candidate.customProperty("mgrs_key") == key:
+                old = candidate
+                break
+        if (old is not None and old.providerType() == "memory" and old.crs() == layer.crs()
+                and old.wkbType() == layer.wkbType()):
+            provider = old.dataProvider()
+            provider.truncate()
+            provider.addFeatures(list(layer.getFeatures()))
+            old.updateExtents()
+            old.setName(layer.name())
+            old.triggerRepaint()
+            return
+        if old is not None:
+            project.removeMapLayer(old.id())
+        layer.setCustomProperty("mgrs_key", key)
+        self.add_layer(group, layer, kind, on_top)
+
+    def remove_unused(self, used):
+        # take away grid layers that the current view no longer needs
+        project = QgsProject.instance()
+        root = project.layerTreeRoot()
+        for layer in list(project.mapLayers().values()):
+            if layer.customProperty("mgrs_grid") == "auto" and layer.customProperty("mgrs_key") not in used:
+                node = root.findLayer(layer.id())
+                kind = layer.customProperty("mgrs_kind")
+                if node is not None and kind:
+                    self.visible[kind] = node.itemVisibilityChecked()
                 project.removeMapLayer(layer.id())
 
     def remove_grid(self):
@@ -510,9 +593,9 @@ class MgrsGridPlugin:
                                        QgsProject.instance()).transform(map_point)
         except Exception:
             return None
-        if not (-80 <= p.y() <= 84 and -180 <= p.x() <= 180):
+        if not (-80 <= p.y() <= 84) or not math.isfinite(p.x()):
             return None
-        return to_mgrs(p.x(), p.y(), QgsProject.instance())
+        return to_mgrs(wrap_longitude(p.x()), p.y(), QgsProject.instance())
 
     def pick(self, map_point):
         text = self.mgrs_at(map_point)
@@ -1147,48 +1230,99 @@ class MgrsGridPlugin:
                 self.message("Could not work out where the view is.", Qgis.MessageLevel.Warning)
             return
         if view.width() <= 0 or view.height() <= 0:
+            self.remove_layers()        # nothing to draw here, and an old grid must not stay behind
+            self.iface.mapCanvas().refresh()
             if not quiet:
                 self.message("The view is outside the area covered by MGRS on UTM zones.", Qgis.MessageLevel.Warning)
             return
 
         spacing = self.spacing or self.auto_spacing(view)
-        jobs, total = self.plan(view, spacing)
-        if total > MAX_CELLS:
-            if not quiet:
-                self.message("%s squares would need about %d squares in this view. "
-                             "Zoom in or choose a larger square size."
-                             % (SPACING_NAMES[spacing], total), Qgis.MessageLevel.Warning)
-                return
-            # while following the view, fall back to the automatic size instead of complaining
-            spacing = self.auto_spacing(view)
+        jobs = []
+        if spacing != ZONES_ONLY:
             jobs, total = self.plan(view, spacing)
             if total > MAX_CELLS:
-                return
+                if not quiet:
+                    self.message("%s squares would need about %d squares in this view. "
+                                 "Zoom in or choose a larger square size."
+                                 % (SPACING_NAMES[spacing], total), Qgis.MessageLevel.Warning)
+                    return
+                # while following the view, fall back to the automatic size instead of complaining
+                spacing = self.auto_spacing(view)
+                jobs = []
+                if spacing != ZONES_ONLY:
+                    jobs, total = self.plan(view, spacing)
+                    if total > MAX_CELLS:
+                        spacing = ZONES_ONLY
 
-        self.remove_layers()
         root = project.layerTreeRoot()
         # an empty group counts as false in QGIS 4, so test for None and not for truth
         group = root.findGroup(GROUP_NAME)
         if group is None:
             group = root.insertGroup(0, GROUP_NAME)
+        used = set()        # the layers this view needs; the rest are removed at the end
+
+        if spacing == ZONES_ONLY:
+            zones = self.build_zone_boxes(view)
+            self.put_layer(group, "zones", zones, "zones", False, used)
+            self.remove_unused(used)
+            self.iface.mapCanvas().refresh()
+            if not quiet:
+                self.message("%d grid zones." % zones.featureCount())
+            return
+
         count = 0
         for job in jobs:
             cells = self.build_cells(spacing, *job)
             if cells.featureCount() == 0:
                 continue
-            project.addMapLayer(cells, False)
-            group.addLayer(cells)
+            where = "%d%s" % (job[0], job[1])
+            self.put_layer(group, "squares " + where, cells, "squares", False, used)
             count += cells.featureCount()
             major = self.build_major_lines(spacing, *job)
             if major is not None and major.featureCount() > 0:
-                project.addMapLayer(major, False)
-                group.insertLayer(0, major)
+                self.put_layer(group, "lines " + where, major, "lines", True, used)
         labels = self.build_labels(spacing, jobs, view)
-        project.addMapLayer(labels, False)
-        group.insertLayer(0, labels)
+        self.put_layer(group, "labels", labels, "labels", True, used)
+        self.remove_unused(used)
         self.iface.mapCanvas().refresh()
         if not quiet:
             self.message("%d squares of %s." % (count, SPACING_NAMES[spacing]))
+
+    def build_zone_boxes(self, view):
+        # the grid zones in the view (6 degrees wide, 8 degrees high), each named with its designation
+        layer = QgsVectorLayer("Polygon?crs=EPSG:4326&field=gzd:string(3)", "MGRS grid zones", "memory")
+        layer.setCustomProperty("mgrs_grid", "auto")
+        features = []
+        for (zone, band), box in sorted(self.zone_strips(view).items()):
+            # the whole zone is drawn, not only the part in the view, so that its name sits in the middle
+            lon = zone_lon_limits(zone, band)
+            south, north = band_lat_limits(band)
+            whole = QgsGeometry.fromRect(QgsRectangle(lon[0], south, lon[1], north)).densifyByDistance(0.5)
+            feature = QgsFeature(layer.fields())
+            feature.setGeometry(whole)
+            feature.setAttributes(["%d%s" % (zone, band)])
+            features.append(feature)
+        layer.dataProvider().addFeatures(features)
+        layer.updateExtents()
+        symbol = QgsFillSymbol.createSimple({"style": "no", "outline_color": "20,40,90,200", "outline_width": "0.3"})
+        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        settings = QgsPalLayerSettings()
+        settings.fieldName = "gzd"
+        text = QgsTextFormat()
+        font = QFont()
+        font.setBold(True)
+        text.setFont(font)
+        text.setSize(11)
+        text.setColor(NAVY)
+        buffer = QgsTextBufferSettings()
+        buffer.setEnabled(True)
+        buffer.setSize(0.8)
+        buffer.setColor(QColor(255, 255, 255))
+        text.setBuffer(buffer)
+        settings.setFormat(text)
+        layer.setLabeling(QgsVectorLayerSimpleLabeling(settings))
+        layer.setLabelsEnabled(True)
+        return layer
 
     def build_cells(self, spacing, zone, band, north, crs, strip, e0, n0, nx, ny):
         name = "MGRS %s, zone %d%s" % (SPACING_NAMES[spacing], zone, band)
