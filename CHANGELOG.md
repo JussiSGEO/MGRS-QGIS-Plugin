@@ -1,0 +1,20 @@
+# Changelog
+
+## 1.4
+- The print layout marks a reference point automatically: a red circle on a grid line crossing near the lower left corner, with its full MGRS coordinate in the legend. A point of your own can be typed instead.
+- Added the 1:15 000 scale.
+
+## 1.3
+- Print layout: smaller page margins, a lower legend strip and thicker grid lines.
+- Print layout: optional reference point marked on the map.
+
+## 1.2
+- New button that makes a print layout of the current view with the MGRS grid, with a choice of paper size, orientation, scale, grid square size, resolution and legend, and optional direct PDF export.
+
+## 1.1
+- New tool to read the MGRS coordinate of a clicked point (copied to the clipboard).
+- New tool to go to a typed MGRS coordinate.
+- New icons.
+
+## 1.0
+- First packaged version: MGRS grid for the current map view with 100 m, 1 km, 10 km and 100 km squares, edge labels on the grid lines, heavier lines at the next size up, and a grid that follows the view.

@@ -1,0 +1,1027 @@
+# MGRS Grid, a QGIS plugin
+# Copyright (C) 2026 Jussi Mattila
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details (file LICENSE).
+#
+# MGRS Grid: draws an MGRS grid for the current map view,
+# with easting labels along the top edge and northing labels along the left edge.
+import math
+import os
+import re
+
+from qgis.PyQt.QtCore import Qt, QRectF, QSizeF, QTimer
+from qgis.PyQt.QtGui import QColor, QFont, QIcon
+from qgis.PyQt.QtWidgets import (
+    QAction, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QFormLayout, QInputDialog, QLineEdit, QMenu, QToolButton,
+)
+from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand, QgsVertexMarker
+from qgis.core import (
+    Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsDistanceArea,
+    QgsFeature, QgsFillSymbol, QgsGeometry, QgsLayoutExporter, QgsLayoutItemLabel, QgsLayoutItemMap,
+    QgsLayoutItem, QgsLayoutItemMapGrid, QgsLayoutItemMarker, QgsLayoutItemPage, QgsLayoutItemPicture,
+    QgsLayoutItemScaleBar, QgsLayoutPoint, QgsLineSymbol, QgsMarkerSymbol, QgsNullSymbolRenderer,
+    QgsPrintLayout, QgsSimpleMarkerSymbolLayer, QgsUnitTypes,
+    QgsPalLayerSettings, QgsPointXY, QgsProject, QgsRectangle, QgsRuleBasedLabeling,
+    QgsSingleSymbolRenderer, QgsTextBackgroundSettings, QgsTextFormat, QgsVectorLayer,
+    QgsWkbTypes,
+)
+
+BANDS = "CDEFGHJKLMNPQRSTUVWX"            # latitude bands, 8 degrees each from 80 S
+ROW_LETTERS = "ABCDEFGHJKLMNPQRSTUV"       # 100 km rows, repeat every 2000 km
+COL_LETTERS = ["ABCDEFGH", "JKLMNPQR", "STUVWXYZ"]  # 100 km columns, repeat every 3 zones
+SPACING_NAMES = {100: "100 m", 1000: "1 km", 10000: "10 km", 100000: "100 km"}
+MAX_CELLS = 20000                          # refuse to build more squares than this
+GROUP_NAME = "MGRS grid"
+NAVY = QColor(20, 40, 90)
+
+
+def band_letter(lat):
+    index = int((lat + 80) // 8)
+    return BANDS[max(0, min(index, 19))]
+
+
+def band_lat_limits(band):
+    south = -80 + 8 * BANDS.index(band)
+    north = 84 if band == "X" else south + 8
+    return south, north
+
+
+def zone_lon_limits(zone, band):
+    # normal zones are 6 degrees wide; Norway (band V) and Svalbard (band X) differ
+    west = (zone - 1) * 6 - 180
+    east = west + 6
+    if band == "V":
+        if zone == 31:
+            east = 3
+        if zone == 32:
+            west = 3
+    if band == "X":
+        if zone in (32, 34, 36):
+            return None
+        if zone == 31:
+            east = 9
+        if zone == 33:
+            west, east = 9, 21
+        if zone == 35:
+            west, east = 21, 33
+        if zone == 37:
+            west = 33
+    return west, east
+
+
+def zone_at(lon, lat):
+    band = band_letter(lat)
+    for zone in range(1, 61):
+        limits = zone_lon_limits(zone, band)
+        if limits and limits[0] <= lon < limits[1]:
+            return zone
+    return 60
+
+
+def square_id(zone, easting, northing):
+    cols = COL_LETTERS[(zone - 1) % 3]
+    col = cols[(int(easting // 100000) - 1) % 8]
+    row = int(northing // 100000) % 20
+    if zone % 2 == 0:
+        row = (row + 5) % 20   # even zones start their row letters at F
+    return col + ROW_LETTERS[row]
+
+
+def utm_crs(zone, north):
+    return QgsCoordinateReferenceSystem("EPSG:%d" % ((32600 if north else 32700) + zone))
+
+
+def to_mgrs(lon, lat, project):
+    # the MGRS reference of a WGS84 position, to 1 m (digits are cut, not rounded)
+    zone = zone_at(lon, lat)
+    wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+    p = QgsCoordinateTransform(wgs, utm_crs(zone, lat >= 0), project).transform(QgsPointXY(lon, lat))
+    e = int(math.floor(p.x()))
+    n = int(math.floor(p.y()))
+    return "%d%s %s %05d %05d" % (zone, band_letter(lat), square_id(zone, e, n), e % 100000, n % 100000)
+
+
+def from_mgrs(text, project):
+    # reads an MGRS reference; returns zone, north, band and the south-west corner and size of its square
+    s = "".join(text.upper().split())
+    m = re.match("^([0-9]{1,2})([C-HJ-NP-X])([A-HJ-NP-Z])([A-HJ-NP-V])([0-9]*)$", s)
+    if not m:
+        raise ValueError("Not an MGRS coordinate. Example: 34V EP 772 574")
+    zone = int(m.group(1))
+    band, col, row, digits = m.group(2), m.group(3), m.group(4), m.group(5)
+    if zone < 1 or zone > 60:
+        raise ValueError("The zone number must be between 1 and 60.")
+    if len(digits) % 2 or len(digits) > 10:
+        raise ValueError("The numbers need the same count of digits for easting and northing, at most 5 + 5.")
+    if zone_lon_limits(zone, band) is None:
+        raise ValueError("Zone %d does not exist in band %s." % (zone, band))
+    cols = COL_LETTERS[(zone - 1) % 3]
+    if col not in cols:
+        raise ValueError("Square letter %s does not occur in zone %d." % (col, zone))
+    half = len(digits) // 2
+    size = 10 ** (5 - half)                 # 2 + 2 digits mean a 1 km square, 5 + 5 mean 1 m
+    e = (cols.index(col) + 1) * 100000 + (int(digits[:half]) * size if half else 0)
+    r = ROW_LETTERS.index(row)
+    if zone % 2 == 0:
+        r = (r - 5) % 20
+    n = r * 100000 + (int(digits[half:]) * size if half else 0)
+    # row letters repeat every 2000 km: step up until we are inside the latitude band
+    north = band >= "N"
+    wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+    central_meridian = (zone - 1) * 6 - 177
+    lowest = QgsCoordinateTransform(wgs, utm_crs(zone, north), project).transform(
+        QgsPointXY(central_meridian, band_lat_limits(band)[0])).y()
+    lowest = math.floor(lowest / 100000) * 100000
+    while n < lowest:
+        n += 2000000
+    return zone, north, band, e, n, size
+
+
+def nice_number(value):
+    # the first of 1, 2, 2.5 or 5 times a power of ten that is not below the value
+    power = 10 ** math.floor(math.log10(value))
+    for step in (1, 2, 2.5, 5, 10):
+        if step * power >= value:
+            return step * power
+    return 10 * power
+
+
+def scale_text(scale):
+    # 25000 becomes "1:25 000"
+    return "1:" + "{:,}".format(int(round(scale))).replace(",", " ")
+
+
+class PrintDialog(QDialog):
+    # the options asked before a print layout is made
+    def __init__(self, parent, default_title, default_reference):
+        super().__init__(parent)
+        self.setWindowTitle("MGRS print layout")
+        form = QFormLayout(self)
+        self.title = QLineEdit(default_title)
+        form.addRow("Title", self.title)
+        self.paper = QComboBox()
+        self.paper.addItems(["A4", "A3", "A2", "A1", "A0", "Letter", "Legal"])
+        self.paper.setCurrentText("A3")
+        form.addRow("Paper size", self.paper)
+        self.orientation = QComboBox()
+        self.orientation.addItems(["Landscape", "Portrait"])
+        form.addRow("Orientation", self.orientation)
+        self.scale = QComboBox()
+        self.scale.setEditable(True)
+        self.scale.addItems(["Fit the current view", "1:5 000", "1:10 000", "1:15 000", "1:20 000", "1:25 000",
+                             "1:50 000", "1:100 000", "1:250 000"])
+        form.addRow("Scale", self.scale)
+        self.squares = QComboBox()
+        self.squares.addItems(["Automatic", "100 m", "1 km", "10 km", "100 km"])
+        form.addRow("Grid squares", self.squares)
+        self.dpi = QComboBox()
+        self.dpi.setEditable(True)
+        self.dpi.addItems(["150", "300", "600"])
+        self.dpi.setCurrentText("300")
+        form.addRow("Resolution (dpi)", self.dpi)
+        self.legend = QCheckBox("Add a legend with the scale and grid details")
+        self.legend.setChecked(True)
+        form.addRow("", self.legend)
+        self.reference = QLineEdit(default_reference)
+        self.reference.setPlaceholderText("Automatic: a grid crossing at the lower left. Or type an MGRS coordinate")
+        self.reference.setMinimumWidth(380)
+        form.addRow("Reference point", self.reference)
+        self.pdf = QCheckBox("Also save the map as a PDF file")
+        form.addRow("", self.pdf)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def chosen_scale(self):
+        # None means fit the current view; otherwise the number after "1:"
+        digits = "".join(ch for ch in self.scale.currentText().split(":")[-1] if ch.isdigit())
+        return float(digits) if digits and float(digits) > 0 else None
+
+    def chosen_spacing(self):
+        return {"100 m": 100, "1 km": 1000, "10 km": 10000, "100 km": 100000}.get(self.squares.currentText())
+
+    def chosen_dpi(self):
+        digits = "".join(ch for ch in self.dpi.currentText() if ch.isdigit())
+        return min(max(int(digits), 50), 1200) if digits else 300
+
+
+class MgrsPickTool(QgsMapToolEmitPoint):
+    # map tool: shows the MGRS coordinate under the mouse and reads it on a click
+    def __init__(self, plugin):
+        super().__init__(plugin.iface.mapCanvas())
+        self.plugin = plugin
+
+    def canvasMoveEvent(self, event):
+        text = self.plugin.mgrs_at(event.mapPoint())
+        if text:
+            self.plugin.iface.mainWindow().statusBar().showMessage("MGRS  " + text)
+
+    def canvasReleaseEvent(self, event):
+        self.plugin.pick(event.mapPoint())
+
+
+class MgrsGridPlugin:
+    def __init__(self, iface):
+        self.iface = iface
+        self.wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+        self.spacing = None      # None means automatic square size
+        self.active = False      # True while a grid is switched on
+        self.busy = False
+        self.last_key = None
+        self.marker = None
+        self.square_band = None
+        self.last_goto = ""
+        self.last_point = ""     # offered as the reference point of a print layout
+
+    # ---------- toolbar and menu ----------
+    def initGui(self):
+        window = self.iface.mainWindow()
+        icon = QIcon(os.path.join(os.path.dirname(__file__), "icon.svg"))
+        self.action = QAction(icon, "MGRS grid", window)
+        self.action.setToolTip("Draw an MGRS grid for the current map view (automatic square size)")
+        self.action.triggered.connect(lambda checked=False: self.make_grid(None))
+
+        self.menu = QMenu(window)
+        for spacing in (100, 1000, 10000, 100000):
+            item = self.menu.addAction("%s squares" % SPACING_NAMES[spacing])
+            item.triggered.connect(lambda checked=False, s=spacing: self.make_grid(s))
+        self.menu.addSeparator()
+        self.follow_action = self.menu.addAction("Follow the view")
+        self.follow_action.setCheckable(True)
+        self.follow_action.setChecked(True)
+        item = self.menu.addAction("Set project CRS to the UTM zone of this view")
+        item.triggered.connect(lambda checked=False: self.set_utm_crs())
+        item = self.menu.addAction("Remove the grid")
+        item.triggered.connect(lambda checked=False: self.remove_grid())
+        item = self.menu.addAction("Clear the marker")
+        item.triggered.connect(lambda checked=False: self.clear_marker())
+
+        self.button = QToolButton()
+        self.button.setDefaultAction(self.action)
+        self.button.setMenu(self.menu)
+        self.button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.toolbar_action = self.iface.addToolBarWidget(self.button)
+        self.iface.addPluginToMenu("MGRS Grid", self.action)
+
+        # two more buttons: read a coordinate by clicking, and go to a coordinate
+        folder = os.path.dirname(__file__)
+        self.pick_action = QAction(QIcon(os.path.join(folder, "icon_pick.svg")), "Read MGRS coordinate", window)
+        self.pick_action.setToolTip("Click on the map to read the MGRS coordinate (it is copied to the clipboard)")
+        self.pick_action.setCheckable(True)
+        self.pick_tool = MgrsPickTool(self)
+        self.pick_tool.setAction(self.pick_action)
+        self.pick_action.triggered.connect(lambda checked=False: self.iface.mapCanvas().setMapTool(self.pick_tool))
+        self.goto_action = QAction(QIcon(os.path.join(folder, "icon_goto.svg")), "Go to MGRS coordinate", window)
+        self.goto_action.setToolTip("Type an MGRS coordinate and move the map there")
+        self.goto_action.triggered.connect(lambda checked=False: self.go_to())
+        self.print_action = QAction(QIcon(os.path.join(folder, "icon_print.svg")), "MGRS print layout", window)
+        self.print_action.setToolTip("Make a print layout of this view with an MGRS grid")
+        self.print_action.triggered.connect(lambda checked=False: self.print_layout())
+        for action in (self.pick_action, self.goto_action, self.print_action):
+            self.iface.addToolBarIcon(action)
+            self.iface.addPluginToMenu("MGRS Grid", action)
+
+        # redraw a moment after the user stops panning or zooming
+        self.timer = QTimer()
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(350)
+        self.timer.timeout.connect(self.on_timer)
+        self.iface.mapCanvas().extentsChanged.connect(self.on_extent_changed)
+
+    def unload(self):
+        try:
+            self.iface.mapCanvas().extentsChanged.disconnect(self.on_extent_changed)
+        except Exception:
+            pass
+        self.timer.stop()
+        self.iface.mapCanvas().unsetMapTool(self.pick_tool)
+        self.clear_marker()
+        self.iface.removeToolBarIcon(self.toolbar_action)
+        self.iface.removePluginMenu("MGRS Grid", self.action)
+        for action in (self.pick_action, self.goto_action, self.print_action):
+            self.iface.removeToolBarIcon(action)
+            self.iface.removePluginMenu("MGRS Grid", action)
+
+    def message(self, text, level=Qgis.Info):
+        self.iface.messageBar().pushMessage("MGRS Grid", text, level=level, duration=6)
+
+    # ---------- following the view ----------
+    def view_key(self):
+        canvas = self.iface.mapCanvas()
+        return (canvas.extent().toString(3), canvas.mapSettings().destinationCrs().authid())
+
+    def on_extent_changed(self):
+        if self.active and self.follow_action.isChecked() and not self.busy:
+            self.timer.start()
+
+    def on_timer(self):
+        if self.active and self.follow_action.isChecked() and self.view_key() != self.last_key:
+            self.refresh(quiet=True)
+
+    # ---------- helpers ----------
+    def view_in_wgs84(self):
+        canvas = self.iface.mapCanvas()
+        to_wgs = QgsCoordinateTransform(canvas.mapSettings().destinationCrs(), self.wgs, QgsProject.instance())
+        r = to_wgs.transformBoundingBox(canvas.extent())
+        # MGRS on UTM zones exists only between 80 S and 84 N
+        return QgsRectangle(max(r.xMinimum(), -180), max(r.yMinimum(), -80),
+                            min(r.xMaximum(), 180), min(r.yMaximum(), 84))
+
+    def auto_spacing(self, view):
+        # pick the smallest square size that gives at most about 30 squares across the view
+        da = QgsDistanceArea()
+        da.setSourceCrs(self.wgs, QgsProject.instance().transformContext())
+        da.setEllipsoid("WGS84")
+        mid = (view.yMinimum() + view.yMaximum()) / 2
+        width = da.measureLine(QgsPointXY(view.xMinimum(), mid), QgsPointXY(view.xMaximum(), mid))
+        for spacing in (100, 1000, 10000, 100000):
+            if width / spacing <= 30:
+                return spacing
+        return 100000
+
+    def zone_strips(self, view):
+        # the part of each UTM zone (north and south separately) that the view covers
+        pieces = {}
+        for zone in range(1, 61):
+            for band in BANDS:
+                lon = zone_lon_limits(zone, band)
+                if lon is None:
+                    continue
+                south, north = band_lat_limits(band)
+                rect = QgsRectangle(lon[0], south, lon[1], north)
+                if not rect.intersects(view):
+                    continue
+                rect = rect.intersect(view)
+                if rect.width() <= 0 or rect.height() <= 0:
+                    continue
+                key = (zone, band >= "N")
+                pieces.setdefault(key, []).append(QgsGeometry.fromRect(rect))
+        return {key: QgsGeometry.unaryUnion(geoms) for key, geoms in pieces.items()}
+
+    def plan(self, view, spacing):
+        # the extent of each zone piece in its own UTM coordinates, and the number of squares
+        project = QgsProject.instance()
+        jobs = []
+        total = 0
+        for (zone, north), strip in sorted(self.zone_strips(view).items()):
+            crs = utm_crs(zone, north)
+            strip = strip.densifyByDistance(0.05)   # so that zone edges stay curved correctly
+            strip.transform(QgsCoordinateTransform(self.wgs, crs, project))
+            box = strip.boundingBox()
+            e0 = math.floor(box.xMinimum() / spacing) * spacing
+            n0 = math.floor(box.yMinimum() / spacing) * spacing
+            nx = int(math.ceil((box.xMaximum() - e0) / spacing))
+            ny = int(math.ceil((box.yMaximum() - n0) / spacing))
+            total += nx * ny
+            jobs.append((zone, north, crs, strip, e0, n0, nx, ny))
+        return jobs, total
+
+    def remove_layers(self):
+        project = QgsProject.instance()
+        for layer in list(project.mapLayers().values()):
+            if layer.customProperty("mgrs_grid") == "auto" and layer.providerType() == "memory":
+                project.removeMapLayer(layer.id())
+
+    def remove_grid(self):
+        self.active = False
+        self.remove_layers()
+        self.iface.mapCanvas().refresh()
+
+    # kept so that older calls still work
+    def remove_old_grids(self):
+        self.remove_grid()
+
+    def set_utm_crs(self):
+        try:
+            centre = self.view_in_wgs84().center()
+        except Exception:
+            self.message("Could not work out where the view is.", Qgis.Warning)
+            return
+        zone = zone_at(centre.x(), centre.y())
+        crs = utm_crs(zone, centre.y() >= 0)
+        QgsProject.instance().setCrs(crs)
+        self.message("Project CRS set to %s (UTM zone %d)." % (crs.authid(), zone))
+
+    # ---------- reading and finding coordinates ----------
+    def mgrs_at(self, map_point):
+        canvas = self.iface.mapCanvas()
+        try:
+            p = QgsCoordinateTransform(canvas.mapSettings().destinationCrs(), self.wgs,
+                                       QgsProject.instance()).transform(map_point)
+        except Exception:
+            return None
+        if not (-80 <= p.y() <= 84 and -180 <= p.x() <= 180):
+            return None
+        return to_mgrs(p.x(), p.y(), QgsProject.instance())
+
+    def pick(self, map_point):
+        text = self.mgrs_at(map_point)
+        if text is None:
+            self.message("This point is outside the area covered by MGRS on UTM zones.", Qgis.Warning)
+            return
+        QApplication.clipboard().setText(text)
+        self.show_marker(map_point, None)
+        self.last_point = text
+        self.message("%s   (copied to the clipboard)" % text)
+
+    def go_to(self):
+        text, ok = QInputDialog.getText(self.iface.mainWindow(), "Go to MGRS coordinate",
+                                        "MGRS coordinate, for example 34V EP 772 574:", text=self.last_goto)
+        if ok and text.strip():
+            self.go_to_text(text)
+
+    def go_to_text(self, text):
+        project = QgsProject.instance()
+        try:
+            zone, north, band, e, n, size = from_mgrs(text, project)
+        except ValueError as error:
+            self.message(str(error), Qgis.Warning)
+            return
+        crs = utm_crs(zone, north)
+        middle = QgsPointXY(e + size / 2.0, n + size / 2.0)
+        # a reference whose square lies far outside its latitude band is a typing mistake
+        where = QgsCoordinateTransform(crs, self.wgs, project).transform(middle)
+        lat = where.y()
+        south, top = band_lat_limits(band)
+        west, east = zone_lon_limits(zone, band)
+        if lat < south - 1 or lat > top + 1 or where.x() < west - 0.5 or where.x() > east + 0.5:
+            self.message("That square does not exist in band %s of zone %d." % (band, zone), Qgis.Warning)
+            return
+        self.last_goto = " ".join(text.upper().split())
+        canvas = self.iface.mapCanvas()
+        to_map = QgsCoordinateTransform(crs, canvas.mapSettings().destinationCrs(), project)
+        square = QgsGeometry.fromRect(QgsRectangle(e, n, e + size, n + size)).densifyByCount(8)
+        square.transform(to_map)
+        half = max(size * 3, 750)             # show some surroundings, at least 1.5 km across
+        view = QgsGeometry.fromRect(QgsRectangle(middle.x() - half, middle.y() - half,
+                                                 middle.x() + half, middle.y() + half)).densifyByCount(8)
+        view.transform(to_map)
+        canvas.setExtent(view.boundingBox())
+        canvas.refresh()
+        self.show_marker(to_map.transform(middle), square if size >= 10 else None)
+        self.last_point = self.last_goto
+        self.message("Showing %s" % self.last_goto)
+
+    def show_marker(self, map_point, square):
+        self.clear_marker()
+        canvas = self.iface.mapCanvas()
+        self.marker = QgsVertexMarker(canvas)
+        self.marker.setCenter(map_point)
+        self.marker.setIconType(QgsVertexMarker.ICON_CROSS)
+        self.marker.setColor(QColor(235, 140, 0))
+        self.marker.setIconSize(20)
+        self.marker.setPenWidth(3)
+        if square is not None:
+            self.square_band = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
+            self.square_band.setToGeometry(square, None)
+            self.square_band.setColor(QColor(235, 140, 0))
+            self.square_band.setFillColor(QColor(242, 182, 50, 55))
+            self.square_band.setWidth(2)
+
+    def clear_marker(self):
+        scene = self.iface.mapCanvas().scene()
+        for item in (self.marker, self.square_band):
+            if item is not None:
+                scene.removeItem(item)
+        self.marker = None
+        self.square_band = None
+        self.last_point = ""
+
+    # ---------- print layout ----------
+    def print_layout(self):
+        project = QgsProject.instance()
+        dialog = PrintDialog(self.iface.mainWindow(), project.title() or project.baseName() or "MGRS map", "")
+        if not dialog.exec():
+            return
+        pdf_path = None
+        if dialog.pdf.isChecked():
+            pdf_path, chosen = QFileDialog.getSaveFileName(self.iface.mainWindow(), "Save the map as PDF",
+                                                           dialog.title.text() + ".pdf", "PDF (*.pdf)")
+            if not pdf_path:
+                return
+        layout = self.build_layout(dialog.title.text(), dialog.paper.currentText(),
+                                   dialog.orientation.currentText() == "Landscape", dialog.chosen_scale(),
+                                   dialog.chosen_spacing(), dialog.chosen_dpi(), dialog.legend.isChecked(), pdf_path,
+                                   dialog.reference.text())
+        if layout is not None:
+            self.iface.openLayoutDesigner(layout)
+
+    def layout_label(self, layout, text, x, y, w, h, size, bold):
+        label = QgsLayoutItemLabel(layout)
+        label.setText(text)
+        font = QFont()
+        font.setBold(bold)
+        text_format = QgsTextFormat()
+        text_format.setFont(font)
+        text_format.setSize(size)
+        text_format.setColor(NAVY)
+        try:
+            label.setTextFormat(text_format)
+        except AttributeError:        # QGIS older than 3.30
+            font.setPointSizeF(size)
+            label.setFont(font)
+        label.attemptSetSceneRect(QRectF(x, y, w, h))
+        layout.addLayoutItem(label)
+        return label
+
+    def build_layout(self, title, paper, landscape, scale, spacing, dpi, legend, pdf_path=None, reference=""):
+        # scale None fits the current view; spacing None picks the square size from the scale
+        project = QgsProject.instance()
+        canvas = self.iface.mapCanvas()
+        try:
+            centre = self.view_in_wgs84().center()
+        except Exception:
+            self.message("Could not work out where the view is.", Qgis.Warning)
+            return None
+        # the map is drawn in the UTM zone of the middle of the view, so the grid is straight
+        zone = zone_at(centre.x(), centre.y())
+        north = centre.y() >= 0
+        crs = utm_crs(zone, north)
+        to_utm = QgsCoordinateTransform(canvas.mapSettings().destinationCrs(), crs, project)
+        view_utm = to_utm.transformBoundingBox(canvas.extent())
+        middle = view_utm.center()
+
+        layout = QgsPrintLayout(project)
+        layout.initializeDefaults()
+        page = layout.pageCollection().page(0)
+        page.setPageSize(paper, QgsLayoutItemPage.Landscape if landscape else QgsLayoutItemPage.Portrait)
+        page_w = page.pageSize().width()
+        page_h = page.pageSize().height()
+        layout.renderContext().setDpi(dpi)
+
+        # millimetres: page margin, room for the grid numbers, and a strip for the legend
+        margin, room_left, room_top = 5, 7, 5
+        strip = 19 if legend else 0
+        gap = 2 if legend else 0
+        map_x = margin + room_left
+        map_y = margin + room_top
+        map_w = page_w - margin - map_x
+        map_h = page_h - margin - map_y - strip - gap
+
+        if scale is None:
+            scale = nice_number(max(view_utm.width() / (map_w / 1000.0), view_utm.height() / (map_h / 1000.0)))
+        if spacing is None:
+            spacing = 100000
+            for candidate in (100, 1000, 10000, 100000):
+                if candidate >= 0.008 * scale:      # squares at least 8 mm on paper
+                    spacing = candidate
+                    break
+        if map_w / 1000.0 * scale / spacing > 250:
+            self.message("%s squares are too small to print at %s. Choose larger squares or a larger scale."
+                         % (SPACING_NAMES[spacing], scale_text(scale)), Qgis.Warning)
+            return None
+        half_w = map_w / 1000.0 * scale / 2
+        half_h = map_h / 1000.0 * scale / 2
+        extent = QgsRectangle(middle.x() - half_w, middle.y() - half_h, middle.x() + half_w, middle.y() + half_h)
+
+        map_item = QgsLayoutItemMap(layout)
+        map_item.attemptSetSceneRect(QRectF(map_x, map_y, map_w, map_h))
+        map_item.setCrs(crs)
+        # everything visible in the view, except the on-screen grid, which the layout draws itself
+        map_item.setLayers([layer for layer in canvas.layers() if layer.customProperty("mgrs_grid") != "auto"])
+        map_item.setKeepLayerSet(True)
+        map_item.setExtent(extent)
+        map_item.setScale(scale)
+        map_item.setFrameEnabled(True)
+        layout.addLayoutItem(map_item)
+
+        # grid lines with the MGRS numbers on the top and left edges
+        digits = 5 - int(round(math.log10(spacing)))
+        if digits:
+            expression = "lpad(to_string(to_int(floor((@grid_number %% 100000) / %d))), %d, '0')" % (spacing, digits)
+        else:
+            offset = 5 if zone % 2 == 0 else 0
+            expression = ("if(@grid_axis = 'x', substr('%s', to_int(@grid_number / 100000), 1), "
+                          "substr('%s', ((to_int(@grid_number / 100000) + %d) %% 20) + 1, 1))"
+                          % (COL_LETTERS[(zone - 1) % 3], ROW_LETTERS, offset))
+        grid = QgsLayoutItemMapGrid("MGRS", map_item)
+        map_item.grids().addGrid(grid)
+        grid.setCrs(crs)
+        grid.setUnits(QgsLayoutItemMapGrid.MapUnit)
+        grid.setIntervalX(spacing)
+        grid.setIntervalY(spacing)
+        grid.setStyle(QgsLayoutItemMapGrid.Solid)
+        grid.setLineSymbol(QgsLineSymbol.createSimple({"color": "20,40,90,190", "width": "0.25"}))
+        grid.setAnnotationEnabled(True)
+        grid.setAnnotationFormat(QgsLayoutItemMapGrid.CustomFormat)
+        grid.setAnnotationExpression(expression)
+        font = QFont()
+        font.setBold(True)
+        text_format = QgsTextFormat()
+        text_format.setFont(font)
+        text_format.setSize(8)
+        text_format.setColor(NAVY)
+        grid.setAnnotationTextFormat(text_format)
+        grid.setAnnotationFrameDistance(1.2)
+        for side in (QgsLayoutItemMapGrid.Left, QgsLayoutItemMapGrid.Top):
+            grid.setAnnotationPosition(QgsLayoutItemMapGrid.OutsideMapFrame, side)
+            grid.setAnnotationDirection(QgsLayoutItemMapGrid.Horizontal, side)
+        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.LatitudeOnly, QgsLayoutItemMapGrid.Left)
+        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.LongitudeOnly, QgsLayoutItemMapGrid.Top)
+        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.HideAll, QgsLayoutItemMapGrid.Right)
+        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.HideAll, QgsLayoutItemMapGrid.Bottom)
+        if spacing < 100000:
+            heavy = QgsLayoutItemMapGrid("MGRS heavy lines", map_item)
+            map_item.grids().addGrid(heavy)
+            heavy.setCrs(crs)
+            heavy.setUnits(QgsLayoutItemMapGrid.MapUnit)
+            heavy.setIntervalX(spacing * 10)
+            heavy.setIntervalY(spacing * 10)
+            heavy.setStyle(QgsLayoutItemMapGrid.Solid)
+            heavy.setLineSymbol(QgsLineSymbol.createSimple({"color": "20,40,90,240", "width": "0.6"}))
+
+        # the reference point: a red circle on the map with its coordinate in the legend.
+        # Left empty, it is the grid line crossing nearest the lower left corner of the sheet.
+        spot = None
+        reference_text = ""
+        reference_note = "Reference point, marked with a red circle on the map"
+        if reference.strip():
+            try:
+                r_zone, r_north, r_band, r_e, r_n, r_size = from_mgrs(reference, project)
+            except ValueError as error:
+                self.message("Reference point: %s" % error, Qgis.Warning)
+                return None
+            spot = QgsPointXY(r_e + r_size / 2.0, r_n + r_size / 2.0)
+            spot = QgsCoordinateTransform(utm_crs(r_zone, r_north), crs, project).transform(spot)
+            # written out as zone and band, square, easting, northing
+            compact = "".join(reference.upper().split())
+            numbers = compact[len(str(r_zone)) + 3:]
+            reference_text = ("%d%s %s %s %s" % (r_zone, r_band, compact[len(str(r_zone)) + 1:len(str(r_zone)) + 3],
+                                                 numbers[:len(numbers) // 2], numbers[len(numbers) // 2:])).strip()
+        else:
+            inset = 0.008 * scale        # keep the circle at least 8 mm inside the map frame
+            r_e = math.ceil((extent.xMinimum() + inset) / spacing) * spacing
+            r_n = math.ceil((extent.yMinimum() + inset) / spacing) * spacing
+            spot = QgsPointXY(r_e, r_n)
+            latitude = QgsCoordinateTransform(crs, self.wgs, project).transform(spot).y()
+            reference_text = "%d%s %s %05d %05d" % (zone, band_letter(latitude), square_id(zone, r_e, r_n),
+                                                    r_e % 100000, r_n % 100000)
+            reference_note = "Reference point, the red circle at the lower left of the map"
+        if extent.contains(spot):
+            symbol = QgsMarkerSymbol.createSimple({"name": "circle", "color": "0,0,0,0", "size": "5",
+                                                   "outline_color": "210,30,30,255", "outline_width": "0.8"})
+            if reference.strip():
+                # a typed point also gets a cross; a grid crossing is already marked by the lines
+                symbol.appendSymbolLayer(QgsSimpleMarkerSymbolLayer.create(
+                    {"name": "cross", "size": "9", "outline_color": "210,30,30,255", "outline_width": "0.5"}))
+            marker = QgsLayoutItemMarker(layout)
+            marker.setSymbol(symbol)
+            layout.addLayoutItem(marker)
+            marker.setReferencePoint(QgsLayoutItem.Middle)
+            marker.attemptMove(QgsLayoutPoint(map_x + (spot.x() - extent.xMinimum()) / scale * 1000.0,
+                                              map_y + (extent.yMaximum() - spot.y()) / scale * 1000.0,
+                                              QgsUnitTypes.LayoutMillimeters))
+        else:
+            reference_text = ""
+            if reference.strip():
+                self.message("The reference point is outside the sheet, so it was left out.", Qgis.Warning)
+
+        if legend:
+            # which grid zone and 100 km squares the sheet covers
+            to_wgs = QgsCoordinateTransform(crs, self.wgs, project)
+            squares = []
+            bands = []
+            e = math.floor(extent.xMinimum() / 100000) * 100000
+            while e < extent.xMaximum():
+                n = math.floor(extent.yMinimum() / 100000) * 100000
+                while n < extent.yMaximum():
+                    name = square_id(zone, e, n)
+                    if name not in squares:
+                        squares.append(name)
+                    n += 100000
+                e += 100000
+            for x in (extent.xMinimum(), extent.xMaximum()):
+                for y in (extent.yMinimum(), extent.yMaximum()):
+                    letter = band_letter(to_wgs.transform(QgsPointXY(x, y)).y())
+                    if letter not in bands:
+                        bands.append(letter)
+            zones = ", ".join("%d%s" % (zone, letter) for letter in sorted(bands))
+            heavy_note = ", heavy lines every %s" % SPACING_NAMES[spacing * 10] if spacing < 100000 else ""
+            lines = [
+                "Scale %s   |   MGRS grid, %s squares%s" % (scale_text(scale), SPACING_NAMES[spacing], heavy_note),
+                "Grid zone designation %s   |   100 km square%s %s" % (zones, "s" if len(squares) > 1 else "", ", ".join(squares)),
+                "%s (%s)   |   Grid north is up" % (crs.description(), crs.authid()),
+            ]
+            if reference_text:
+                lines.append("%s: %s" % (reference_note, reference_text))
+            strip_y = page_h - margin - strip
+            self.layout_label(layout, title, map_x, strip_y, map_w * 0.6, 6, 13, True)
+            self.layout_label(layout, "\n".join(lines), map_x, strip_y + 6, map_w * 0.62, strip - 6, 7.5, False)
+
+            segment = nice_number(0.02 * scale)      # two segments, together 40 to 50 mm long
+            bar = QgsLayoutItemScaleBar(layout)
+            bar.setStyle("Single Box")
+            bar.setLinkedMap(map_item)
+            if segment >= 1000:
+                bar.setUnits(QgsUnitTypes.DistanceKilometers)
+                bar.setUnitsPerSegment(segment / 1000.0)
+                bar.setUnitLabel("km")
+            else:
+                bar.setUnits(QgsUnitTypes.DistanceMeters)
+                bar.setUnitsPerSegment(segment)
+                bar.setUnitLabel("m")
+            bar.setNumberOfSegments(2)
+            bar.setNumberOfSegmentsLeft(0)
+            bar.setHeight(2.2)
+            bar.update()
+            layout.addLayoutItem(bar)
+            bar.attemptMove(QgsLayoutPoint(map_x + map_w * 0.64, strip_y + 4, QgsUnitTypes.LayoutMillimeters))
+
+            arrow = QgsLayoutItemPicture(layout)
+            arrow.setPicturePath(":/images/north_arrows/layout_default_north_arrow.svg")
+            arrow.attemptSetSceneRect(QRectF(map_x + map_w - 10, strip_y + 1, 10, strip - 2))
+            layout.addLayoutItem(arrow)
+
+        # a name that is not taken yet
+        manager = project.layoutManager()
+        base = "%s, %s" % (title or "MGRS map", scale_text(scale))
+        name = base
+        number = 2
+        while manager.layoutByName(name) is not None:
+            name = "%s (%d)" % (base, number)
+            number += 1
+        layout.setName(name)
+        manager.addLayout(layout)
+
+        if pdf_path:
+            settings = QgsLayoutExporter.PdfExportSettings()
+            settings.dpi = dpi
+            result = QgsLayoutExporter(layout).exportToPdf(pdf_path, settings)
+            if result == QgsLayoutExporter.Success:
+                self.message("Saved %s" % pdf_path)
+            else:
+                self.message("The PDF could not be saved.", Qgis.Warning)
+        return layout
+
+    # ---------- the grid ----------
+    def make_grid(self, spacing=None):
+        self.spacing = spacing
+        self.active = True
+        self.refresh(quiet=False)
+
+    def refresh(self, quiet=False):
+        if self.busy:
+            return
+        self.busy = True
+        try:
+            self.build(quiet)
+        finally:
+            self.busy = False
+            self.last_key = self.view_key()
+
+    def build(self, quiet):
+        project = QgsProject.instance()
+        try:
+            view = self.view_in_wgs84()
+        except Exception:
+            if not quiet:
+                self.message("Could not work out where the view is.", Qgis.Warning)
+            return
+        if view.width() <= 0 or view.height() <= 0:
+            if not quiet:
+                self.message("The view is outside the area covered by MGRS on UTM zones.", Qgis.Warning)
+            return
+
+        spacing = self.spacing or self.auto_spacing(view)
+        jobs, total = self.plan(view, spacing)
+        if total > MAX_CELLS:
+            if not quiet:
+                self.message("%s squares would need about %d squares in this view. Zoom in or choose a larger square size."
+                             % (SPACING_NAMES[spacing], total), Qgis.Warning)
+                return
+            # while following the view, fall back to the automatic size instead of complaining
+            spacing = self.auto_spacing(view)
+            jobs, total = self.plan(view, spacing)
+            if total > MAX_CELLS:
+                return
+
+        self.remove_layers()
+        root = project.layerTreeRoot()
+        group = root.findGroup(GROUP_NAME) or root.insertGroup(0, GROUP_NAME)
+        count = 0
+        for job in jobs:
+            cells = self.build_cells(spacing, *job)
+            if cells.featureCount() == 0:
+                continue
+            project.addMapLayer(cells, False)
+            group.addLayer(cells)
+            count += cells.featureCount()
+            major = self.build_major_lines(spacing, *job)
+            if major is not None and major.featureCount() > 0:
+                project.addMapLayer(major, False)
+                group.insertLayer(0, major)
+        labels = self.build_labels(spacing, jobs, view)
+        project.addMapLayer(labels, False)
+        group.insertLayer(0, labels)
+        self.iface.mapCanvas().refresh()
+        if not quiet:
+            self.message("%d squares of %s." % (count, SPACING_NAMES[spacing]))
+
+    def build_cells(self, spacing, zone, north, crs, strip, e0, n0, nx, ny):
+        name = "MGRS %s, zone %d%s" % (SPACING_NAMES[spacing], zone, "N" if north else "S")
+        uri = ("Polygon?crs=%s&field=mgrs:string(20)&field=gzd:string(3)&field=sq100km:string(2)"
+               "&field=easting:string(5)&field=northing:string(5)") % crs.authid()
+        layer = QgsVectorLayer(uri, name, "memory")
+        layer.setCustomProperty("mgrs_grid", "auto")
+        to_wgs = QgsCoordinateTransform(crs, self.wgs, QgsProject.instance())
+        engine = QgsGeometry.createGeometryEngine(strip.constGet())
+        engine.prepareGeometry()
+        digits = 5 - int(round(math.log10(spacing)))   # 1 km squares use 2 digits each way
+
+        features = []
+        for i in range(nx):
+            for j in range(ny):
+                e = e0 + i * spacing
+                n = n0 + j * spacing
+                cell = QgsGeometry.fromRect(QgsRectangle(e, n, e + spacing, n + spacing))
+                if not engine.contains(cell.constGet()):
+                    # square on a zone edge or on the edge of the view: cut it
+                    if not engine.intersects(cell.constGet()):
+                        continue
+                    cell = cell.intersection(strip)
+                    if cell.isEmpty() or cell.type() != QgsWkbTypes.PolygonGeometry:
+                        continue
+                centre = to_wgs.transform(cell.centroid().asPoint())
+                gzd = "%d%s" % (zone, band_letter(centre.y()))
+                square = square_id(zone, e, n)
+                east = str(int(e % 100000) // spacing).zfill(digits) if digits else ""
+                north_part = str(int(n % 100000) // spacing).zfill(digits) if digits else ""
+                feature = QgsFeature(layer.fields())
+                feature.setGeometry(cell)
+                feature.setAttributes([("%s %s %s %s" % (gzd, square, east, north_part)).strip(),
+                                       gzd, square, east, north_part])
+                features.append(feature)
+        layer.dataProvider().addFeatures(features)
+        layer.updateExtents()
+        symbol = QgsFillSymbol.createSimple({"style": "no", "outline_color": "20,40,90,150", "outline_width": "0.18"})
+        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        return layer
+
+    def build_major_lines(self, spacing, zone, north, crs, strip, e0, n0, nx, ny):
+        # heavier lines at the next size up, e.g. every 10 km on a 1 km grid
+        if spacing >= 100000:
+            return None
+        major = spacing * 10
+        name = "MGRS %s lines, zone %d%s" % (SPACING_NAMES[major], zone, "N" if north else "S")
+        layer = QgsVectorLayer("MultiLineString?crs=%s" % crs.authid(), name, "memory")
+        layer.setCustomProperty("mgrs_grid", "auto")
+        box = strip.boundingBox()
+        lines = []
+        e = math.ceil(box.xMinimum() / major) * major
+        while e <= box.xMaximum():
+            lines.append([QgsPointXY(e, box.yMinimum()), QgsPointXY(e, box.yMaximum())])
+            e += major
+        n = math.ceil(box.yMinimum() / major) * major
+        while n <= box.yMaximum():
+            lines.append([QgsPointXY(box.xMinimum(), n), QgsPointXY(box.xMaximum(), n)])
+            n += major
+        features = []
+        for points in lines:
+            geom = QgsGeometry.fromPolylineXY(points).intersection(strip)
+            if geom.isEmpty() or geom.type() != QgsWkbTypes.LineGeometry:
+                continue
+            geom.convertToMultiType()
+            feature = QgsFeature()
+            feature.setGeometry(geom)
+            features.append(feature)
+        layer.dataProvider().addFeatures(features)
+        layer.updateExtents()
+        symbol = QgsLineSymbol.createSimple({"color": "20,40,90,230", "width": "0.5"})
+        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        return layer
+
+    # ---------- labels along the edges of the view ----------
+    def build_labels(self, spacing, jobs, view):
+        project = QgsProject.instance()
+        canvas = self.iface.mapCanvas()
+        map_crs = canvas.mapSettings().destinationCrs()
+        ext = canvas.extent()
+        px = canvas.mapUnitsPerPixel()
+        top_y = ext.yMaximum() - 24 * px
+        left_x = ext.xMinimum() + 30 * px
+        right_x = ext.xMaximum() - 30 * px
+        top = QgsGeometry.fromPolylineXY([QgsPointXY(ext.xMinimum(), top_y), QgsPointXY(ext.xMaximum(), top_y)])
+        left = QgsGeometry.fromPolylineXY([QgsPointXY(left_x, ext.yMinimum()), QgsPointXY(left_x, ext.yMaximum())])
+        right = QgsGeometry.fromPolylineXY([QgsPointXY(right_x, ext.yMinimum()), QgsPointXY(right_x, ext.yMaximum())])
+        digits = 5 - int(round(math.log10(spacing)))
+
+        found = {"top": [], "left": [], "right": []}   # lists of (position along the edge, text, point)
+        for zone, north, crs, strip, e0, n0, nx, ny in jobs:
+            to_map = QgsCoordinateTransform(crs, map_crs, project)
+            box = strip.boundingBox()
+
+            def crossing(points, edges):
+                # where the centre line of a column or row meets an edge of the view
+                line = QgsGeometry.fromPolylineXY(points).intersection(strip)
+                if line.isEmpty() or line.type() != QgsWkbTypes.LineGeometry:
+                    return None, None
+                line = line.densifyByCount(20)
+                line.transform(to_map)
+                for edge_name, edge in edges:
+                    hit = line.intersection(edge)
+                    if not hit.isEmpty():
+                        return edge_name, hit.centroid().asPoint()
+                return None, None
+
+            for i in range(nx + 1):
+                e = e0 + i * spacing
+                # numbers sit on the grid line itself; 100 km square letters sit mid-square
+                centre = e if digits else e + spacing / 2.0
+                name, point = crossing([QgsPointXY(centre, box.yMinimum()), QgsPointXY(centre, box.yMaximum())],
+                                       [("top", top)])
+                if point is None:
+                    continue
+                text = str(int(e % 100000) // spacing).zfill(digits) if digits else square_id(zone, e, 0)[0]
+                found["top"].append((point.x(), text, point))
+            for j in range(ny + 1):
+                n = n0 + j * spacing
+                centre = n if digits else n + spacing / 2.0
+                name, point = crossing([QgsPointXY(box.xMinimum(), centre), QgsPointXY(box.xMaximum(), centre)],
+                                       [("left", left), ("right", right)])
+                if point is None:
+                    continue
+                text = str(int(n % 100000) // spacing).zfill(digits) if digits else square_id(zone, 500000, n)[1]
+                found[name].append((point.y(), text, point))
+
+        layer = QgsVectorLayer("Point?field=text:string(12)&field=edge:string(6)", "MGRS labels", "memory")
+        layer.setCrs(map_crs)
+        layer.setCustomProperty("mgrs_grid", "auto")
+        features = []
+
+        def add(text, edge, point):
+            feature = QgsFeature(layer.fields())
+            feature.setGeometry(QgsGeometry.fromPointXY(point))
+            feature.setAttributes([text, edge])
+            features.append(feature)
+
+        # keep the corner free for the square name, and skip labels that would sit too close together
+        gaps = {"top": 58 * px, "left": 30 * px, "right": 30 * px}
+        for edge, items in found.items():
+            last = None
+            for position, text, point in sorted(items, key=lambda item: item[0]):
+                if edge == "top" and position < ext.xMinimum() + 140 * px:
+                    continue
+                if edge != "top" and position > ext.yMaximum() - 54 * px:
+                    continue
+                if last is not None and position - last < gaps[edge]:
+                    continue
+                last = position
+                add(text, edge, point)
+
+        # the square name in the top left corner, taken from the middle of the view
+        centre = view.center()
+        zone = zone_at(centre.x(), centre.y())
+        crs = utm_crs(zone, centre.y() >= 0)
+        utm = QgsCoordinateTransform(self.wgs, crs, project).transform(centre)
+        corner_text = "%d%s %s" % (zone, band_letter(centre.y()), square_id(zone, utm.x(), utm.y()))
+        add(corner_text, "corner", QgsPointXY(ext.xMinimum() + 66 * px, top_y))
+
+        layer.dataProvider().addFeatures(features)
+        layer.updateExtents()
+        layer.setRenderer(QgsNullSymbolRenderer())
+
+        root = QgsRuleBasedLabeling.Rule(None)
+        rule = QgsRuleBasedLabeling.Rule(self.label_settings(NAVY, QColor(255, 255, 255, 225), QColor(20, 40, 90, 110)))
+        rule.setFilterExpression("\"edge\" <> 'corner'")
+        root.appendChild(rule)
+        rule = QgsRuleBasedLabeling.Rule(self.label_settings(QColor(255, 255, 255), QColor(20, 40, 90, 235), QColor(20, 40, 90, 235)))
+        rule.setFilterExpression("\"edge\" = 'corner'")
+        root.appendChild(rule)
+        layer.setLabeling(QgsRuleBasedLabeling(root))
+        layer.setLabelsEnabled(True)
+        return layer
+
+    def label_settings(self, text_colour, fill_colour, stroke_colour):
+        settings = QgsPalLayerSettings()
+        settings.fieldName = "text"
+        settings.placement = Qgis.LabelPlacement.OverPoint
+        settings.placementSettings().setOverlapHandling(Qgis.LabelOverlapHandling.AllowOverlapIfRequired)
+        text = QgsTextFormat()
+        font = QFont()
+        font.setBold(True)
+        text.setFont(font)
+        text.setSize(15)
+        text.setColor(text_colour)
+        background = QgsTextBackgroundSettings()
+        background.setEnabled(True)
+        background.setType(QgsTextBackgroundSettings.ShapeRectangle)
+        background.setSizeType(QgsTextBackgroundSettings.SizeBuffer)
+        background.setSize(QSizeF(1.1, 0.5))
+        background.setRadii(QSizeF(1.0, 1.0))
+        background.setFillColor(fill_colour)
+        background.setStrokeColor(stroke_colour)
+        background.setStrokeWidth(0.12)
+        text.setBackground(background)
+        settings.setFormat(text)
+        return settings
