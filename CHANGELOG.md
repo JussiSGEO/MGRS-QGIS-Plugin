@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.1
+- NATO style: the north diagram now gives the angle between neighbouring norths.
+- NATO style: the grid zone designation and the 100 km square are stated once, in the grid reference box.
+
 ## 1.7.0
 - The print layout now states the magnetic declination, calculated with the World Magnetic Model (WMM2025) for the middle of the sheet and the current date.
 - The NATO style gives the declination with its annual change, the grid-magnetic angle and the rule for converting a magnetic azimuth to a grid azimuth, and its north diagram shows grid, true and magnetic north.

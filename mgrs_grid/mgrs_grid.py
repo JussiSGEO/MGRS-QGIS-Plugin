@@ -986,8 +986,6 @@ class MgrsGridPlugin:
             grid_note,
             "PROJECTION: TRANSVERSE MERCATOR",
             "HORIZONTAL DATUM: WGS 84",
-            "GRID ZONE DESIGNATION: %s" % zones,
-            "100,000 M SQUARE IDENTIFICATION: %s" % ", ".join(squares),
             convergence_note,
             magnetic_note,
             angle_note,
@@ -1028,8 +1026,7 @@ class MgrsGridPlugin:
 
         # grid reference box, with the red circle on the map as the worked example
         box = ["GRID REFERENCE", "GRID ZONE DESIGNATION: %s" % zones,
-               "100,000 M SQUARE: %s" % ", ".join(squares),
-               "READ RIGHT TO THE POINT, THEN UP."]
+               "100,000 M SQUARE IDENTIFICATION: %s" % ", ".join(squares)]
         if reference_text:
             box.append("EXAMPLE, RED CIRCLE ON THE MAP:")
             box.append(reference_text)
@@ -1043,7 +1040,8 @@ class MgrsGridPlugin:
                           DATUM_BROWN, Qt.AlignmentFlag.AlignRight)
         base_x = x0 + width * 0.935
         base_y = y0 + strip - 5
-        length = 11.0
+        length = 13.0
+        spread = 24            # degrees between neighbouring prongs as drawn
         pen = QgsLineSymbol.createSimple({"color": "0,0,0,255", "width": "0.15"})
 
         def prong(angle, name):
@@ -1060,7 +1058,23 @@ class MgrsGridPlugin:
         norths = sorted([(0.0, "GN"), (convergence, "TN"), (grid_magnetic, "MN")])
         grid_place = [name for angle, name in norths].index("GN")
         for place, (angle, name) in enumerate(norths):
-            prong((place - grid_place) * 16, name)
+            prong((place - grid_place) * spread, name)
+        # between each pair of neighbours: a dashed arc and the real angle between them
+        dashed = QgsLineSymbol.createSimple({"color": "0,0,0,255", "width": "0.12", "use_custom_dash": "1",
+                                             "customdash": "0.8;0.4"})
+        for place in range(len(norths) - 1):
+            first = (place - grid_place) * spread
+            points = []
+            for step in range(7):
+                drawn = math.radians(first + spread * step / 6.0)
+                points.append(QPointF(base_x + 8.5 * math.sin(drawn), base_y - 8.5 * math.cos(drawn)))
+            arc = QgsLayoutItemPolyline(QPolygonF(points), layout)
+            arc.setSymbol(dashed.clone())
+            layout.addLayoutItem(arc)
+            between = math.radians(first + spread / 2.0)
+            value = "%.1f°" % (norths[place + 1][0] - norths[place][0])
+            self.layout_label(layout, value, base_x + 10.6 * math.sin(between) - 3.5,
+                              base_y - 10.6 * math.cos(between) - 1.2, 7, 2.6, 4.5, False, BLACK, centre_align)
         self.layout_label(layout, "NOT TO ANGLE", x0 + width * 0.87, y0 + strip - 4.2,
                           width * 0.13, 4, 4.5, False, BLACK, centre_align)
 
