@@ -2,7 +2,7 @@
 
 ## 1.5
 - Code tidied for the QGIS plugin repository: enum references written in the fully scoped form that Qt 6 and QGIS 4 require, and a clean result from the Bandit, detect-secrets and Flake8 checks.
-- The minimum QGIS version is now 3.40.
+- Works in QGIS 4 as well as QGIS 3; tested on QGIS 3.44 and QGIS 4.0. The minimum QGIS version is now 3.40.
 - Licensed under the GNU General Public License, version 2 or later.
 
 ## 1.4

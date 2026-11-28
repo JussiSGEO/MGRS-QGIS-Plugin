@@ -1,6 +1,7 @@
 [general]
 name=MGRS Grid
 qgisMinimumVersion=3.40
+qgisMaximumVersion=4.99
 description=MGRS grid with edge labels for the current map view, plus tools to read and go to MGRS coordinates and to make a print layout
 about=Adds a toolbar button that builds an MGRS grid (100 m, 1 km, 10 km or 100 km squares) over whatever the map canvas shows, and keeps it up to date as you pan and zoom. Easting labels sit on the grid lines along the top edge of the view and northing labels along the left edge; the 100 km square name is shown in the corner. Every square carries its MGRS reference as an attribute. Works worldwide between 80 S and 84 N, including the irregular zones over Norway and Svalbard. Two more buttons read the MGRS coordinate of a clicked point (copied to the clipboard) and move the map to a typed MGRS coordinate. A fourth button makes a print layout of the view with the MGRS grid, with a choice of paper size, scale, resolution and an optional legend. The grid is a temporary layer per UTM zone; export it to keep it.
 version=1.5
