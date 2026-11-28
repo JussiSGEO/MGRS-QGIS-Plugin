@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.0
+- New NATO style option for the print layout, following the layout conventions of the DGIWG Defence Topographic Map (DTM50): black grid lines and numbers, grid numbers on all four sides, geographic ticks with latitude and longitude, cyan numbered ticks for a neighbouring UTM zone, three bar scales, geodetic notes, a grid reference box, a WGS 84 banner and a grid north and true north diagram.
+- The plugin metadata now carries the changelog.
+
 ## 1.5.1
 - Fixed: in QGIS 4 every redraw of the grid added another empty "MGRS grid" group to the layer list.
 - "Remove the grid" now removes the group as well.

@@ -17,8 +17,8 @@ import math
 import os
 import re
 
-from qgis.PyQt.QtCore import Qt, QRectF, QSizeF, QTimer
-from qgis.PyQt.QtGui import QAction, QColor, QFont, QIcon
+from qgis.PyQt.QtCore import Qt, QPointF, QRectF, QSizeF, QTimer
+from qgis.PyQt.QtGui import QAction, QColor, QFont, QIcon, QPolygonF
 from qgis.PyQt.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QInputDialog, QLineEdit, QMenu, QToolButton,
@@ -28,6 +28,7 @@ from qgis.core import (
     Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsDistanceArea,
     QgsFeature, QgsFillSymbol, QgsGeometry, QgsLayoutExporter, QgsLayoutItemLabel, QgsLayoutItemMap,
     QgsLayoutItem, QgsLayoutItemMapGrid, QgsLayoutItemMarker, QgsLayoutItemPage, QgsLayoutItemPicture,
+    QgsLayoutItemPolyline,
     QgsLayoutItemScaleBar, QgsLayoutPoint, QgsLineSymbol, QgsMarkerSymbol, QgsNullSymbolRenderer,
     QgsPrintLayout, QgsSimpleMarkerSymbolLayer,
     QgsPalLayerSettings, QgsPointXY, QgsProject, QgsRectangle, QgsRuleBasedLabeling,
@@ -41,6 +42,9 @@ SPACING_NAMES = {100: "100 m", 1000: "1 km", 10000: "10 km", 100000: "100 km"}
 MAX_CELLS = 20000                          # refuse to build more squares than this
 GROUP_NAME = "MGRS grid"
 NAVY = QColor(20, 40, 90)
+BLACK = QColor(0, 0, 0)
+CYAN = QColor(0, 150, 215)          # neighbouring zone on NATO style sheets
+DATUM_BROWN = QColor(124, 37, 41)    # the datum banner on NATO style sheets
 
 
 def band_letter(lat):
@@ -159,6 +163,24 @@ def nice_number(value):
     return 10 * power
 
 
+def nice_floor(value):
+    # the largest of 1, 2, 2.5 or 5 times a power of ten that is not above the value
+    power = 10 ** math.floor(math.log10(value))
+    for step in (5, 2.5, 2, 1):
+        if step * power <= value:
+            return step * power
+    return power
+
+
+def degrees_minutes(lat, lon):
+    # 61.8421, 22.4670 becomes 61°51'N 22°28'E
+    parts = []
+    for value, positive, negative in ((lat, "N", "S"), (lon, "E", "W")):
+        minutes = int(round(abs(value) * 60))
+        parts.append("%d°%02d'%s" % (minutes // 60, minutes % 60, positive if value >= 0 else negative))
+    return " ".join(parts)
+
+
 def scale_text(scale):
     # 25000 becomes "1:25 000"
     return "1:" + "{:,}".format(int(round(scale))).replace(",", " ")
@@ -199,6 +221,8 @@ class PrintDialog(QDialog):
         self.reference.setPlaceholderText("Automatic: a grid crossing at the lower left. Or type an MGRS coordinate")
         self.reference.setMinimumWidth(380)
         form.addRow("Reference point", self.reference)
+        self.nato = QCheckBox("NATO style: black grid, numbers on all sides, geographic ticks, three bar scales")
+        form.addRow("", self.nato)
         self.pdf = QCheckBox("Also save the map as a PDF file")
         form.addRow("", self.pdf)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -520,19 +544,24 @@ class MgrsGridPlugin:
         layout = self.build_layout(dialog.title.text(), dialog.paper.currentText(),
                                    dialog.orientation.currentText() == "Landscape", dialog.chosen_scale(),
                                    dialog.chosen_spacing(), dialog.chosen_dpi(), dialog.legend.isChecked(), pdf_path,
-                                   dialog.reference.text())
+                                   dialog.reference.text(), dialog.nato.isChecked())
         if layout is not None:
             self.iface.openLayoutDesigner(layout)
 
-    def layout_label(self, layout, text, x, y, w, h, size, bold):
+    def layout_label(self, layout, text, x, y, w, h, size, bold, colour=NAVY, align=None, frame=False):
         label = QgsLayoutItemLabel(layout)
         label.setText(text)
+        if align is not None:
+            label.setHAlign(align)
+        if frame:
+            label.setFrameEnabled(True)
+            label.setMargin(1.2)
         font = QFont()
         font.setBold(bold)
         text_format = QgsTextFormat()
         text_format.setFont(font)
         text_format.setSize(size)
-        text_format.setColor(NAVY)
+        text_format.setColor(colour)
         try:
             label.setTextFormat(text_format)
         except AttributeError:        # QGIS older than 3.30
@@ -542,7 +571,8 @@ class MgrsGridPlugin:
         layout.addLayoutItem(label)
         return label
 
-    def build_layout(self, title, paper, landscape, scale, spacing, dpi, legend, pdf_path=None, reference=""):
+    def build_layout(self, title, paper, landscape, scale, spacing, dpi, legend, pdf_path=None, reference="",
+                     nato=False):
         # scale None fits the current view; spacing None picks the square size from the scale
         project = QgsProject.instance()
         canvas = self.iface.mapCanvas()
@@ -569,13 +599,21 @@ class MgrsGridPlugin:
         layout.renderContext().setDpi(dpi)
 
         # millimetres: page margin, room for the grid numbers, and a strip for the legend
-        margin, room_left, room_top = 5, 7, 5
-        strip = 19 if legend else 0
+        margin = 5
+        if nato:
+            # grid numbers on all four sides with geographic values outside them, and a title band on top
+            room_left = room_right = room_top = room_bottom = 12
+            title_band = 8
+            strip = 30 if legend else 0
+        else:
+            room_left, room_top, room_right, room_bottom = 7, 5, 0, 0
+            title_band = 0
+            strip = 19 if legend else 0
         gap = 2 if legend else 0
         map_x = margin + room_left
-        map_y = margin + room_top
-        map_w = page_w - margin - map_x
-        map_h = page_h - margin - map_y - strip - gap
+        map_y = margin + title_band + room_top
+        map_w = page_w - margin - room_right - map_x
+        map_h = page_h - margin - strip - gap - room_bottom - map_y
 
         if scale is None:
             scale = nice_number(max(view_utm.width() / (map_w / 1000.0), view_utm.height() / (map_h / 1000.0)))
@@ -620,7 +658,8 @@ class MgrsGridPlugin:
         grid.setIntervalX(spacing)
         grid.setIntervalY(spacing)
         grid.setStyle(QgsLayoutItemMapGrid.GridStyle.Solid)
-        grid.setLineSymbol(QgsLineSymbol.createSimple({"color": "20,40,90,190", "width": "0.25"}))
+        ink = "0,0,0,255" if nato else "20,40,90,190"
+        grid.setLineSymbol(QgsLineSymbol.createSimple({"color": ink, "width": "0.2" if nato else "0.25"}))
         grid.setAnnotationEnabled(True)
         grid.setAnnotationFormat(QgsLayoutItemMapGrid.AnnotationFormat.CustomFormat)
         grid.setAnnotationExpression(expression)
@@ -629,16 +668,19 @@ class MgrsGridPlugin:
         text_format = QgsTextFormat()
         text_format.setFont(font)
         text_format.setSize(8)
-        text_format.setColor(NAVY)
+        text_format.setColor(BLACK if nato else NAVY)
         grid.setAnnotationTextFormat(text_format)
         grid.setAnnotationFrameDistance(1.2)
-        for side in (QgsLayoutItemMapGrid.BorderSide.Left, QgsLayoutItemMapGrid.BorderSide.Top):
-            grid.setAnnotationPosition(QgsLayoutItemMapGrid.AnnotationPosition.OutsideMapFrame, side)
-            grid.setAnnotationDirection(QgsLayoutItemMapGrid.AnnotationDirection.Horizontal, side)
-        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.DisplayMode.LatitudeOnly, QgsLayoutItemMapGrid.BorderSide.Left)
-        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.DisplayMode.LongitudeOnly, QgsLayoutItemMapGrid.BorderSide.Top)
-        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.DisplayMode.HideAll, QgsLayoutItemMapGrid.BorderSide.Right)
-        grid.setAnnotationDisplay(QgsLayoutItemMapGrid.DisplayMode.HideAll, QgsLayoutItemMapGrid.BorderSide.Bottom)
+        side = QgsLayoutItemMapGrid.BorderSide
+        show = QgsLayoutItemMapGrid.DisplayMode
+        for edge in (side.Left, side.Right, side.Top, side.Bottom):
+            grid.setAnnotationPosition(QgsLayoutItemMapGrid.AnnotationPosition.OutsideMapFrame, edge)
+            grid.setAnnotationDirection(QgsLayoutItemMapGrid.AnnotationDirection.Horizontal, edge)
+        # northings on the left and eastings on top; the NATO style repeats them on the right and bottom
+        grid.setAnnotationDisplay(show.LatitudeOnly, side.Left)
+        grid.setAnnotationDisplay(show.LongitudeOnly, side.Top)
+        grid.setAnnotationDisplay(show.LatitudeOnly if nato else show.HideAll, side.Right)
+        grid.setAnnotationDisplay(show.LongitudeOnly if nato else show.HideAll, side.Bottom)
         if spacing < 100000:
             heavy = QgsLayoutItemMapGrid("MGRS heavy lines", map_item)
             map_item.grids().addGrid(heavy)
@@ -647,7 +689,9 @@ class MgrsGridPlugin:
             heavy.setIntervalX(spacing * 10)
             heavy.setIntervalY(spacing * 10)
             heavy.setStyle(QgsLayoutItemMapGrid.GridStyle.Solid)
-            heavy.setLineSymbol(QgsLineSymbol.createSimple({"color": "20,40,90,240", "width": "0.6"}))
+            heavy.setLineSymbol(QgsLineSymbol.createSimple({"color": "0,0,0,255" if nato else "20,40,90,240",
+                                                            "width": "0.45" if nato else "0.6"}))
+        other_zones = self.nato_grids(map_item, crs, zone, north, extent, scale, spacing, digits) if nato else []
 
         # the reference point: a red circle on the map with its coordinate in the legend.
         # Left empty, it is the grid line crossing nearest the lower left corner of the sheet.
@@ -695,26 +739,30 @@ class MgrsGridPlugin:
             if reference.strip():
                 self.message("The reference point is outside the sheet, so it was left out.", Qgis.MessageLevel.Warning)
 
-        if legend:
-            # which grid zone and 100 km squares the sheet covers
-            to_wgs = QgsCoordinateTransform(crs, self.wgs, project)
-            squares = []
-            bands = []
-            e = math.floor(extent.xMinimum() / 100000) * 100000
-            while e < extent.xMaximum():
-                n = math.floor(extent.yMinimum() / 100000) * 100000
-                while n < extent.yMaximum():
-                    name = square_id(zone, e, n)
-                    if name not in squares:
-                        squares.append(name)
-                    n += 100000
-                e += 100000
-            for x in (extent.xMinimum(), extent.xMaximum()):
-                for y in (extent.yMinimum(), extent.yMaximum()):
-                    letter = band_letter(to_wgs.transform(QgsPointXY(x, y)).y())
-                    if letter not in bands:
-                        bands.append(letter)
-            zones = ", ".join("%d%s" % (zone, letter) for letter in sorted(bands))
+        # which grid zone and 100 km squares the sheet covers
+        to_wgs = QgsCoordinateTransform(crs, self.wgs, project)
+        squares = []
+        bands = []
+        e = math.floor(extent.xMinimum() / 100000) * 100000
+        while e < extent.xMaximum():
+            n = math.floor(extent.yMinimum() / 100000) * 100000
+            while n < extent.yMaximum():
+                name = square_id(zone, e, n)
+                if name not in squares:
+                    squares.append(name)
+                n += 100000
+            e += 100000
+        for x in (extent.xMinimum(), extent.xMaximum()):
+            for y in (extent.yMinimum(), extent.yMaximum()):
+                letter = band_letter(to_wgs.transform(QgsPointXY(x, y)).y())
+                if letter not in bands:
+                    bands.append(letter)
+        zones = ", ".join("%d%s" % (zone, letter) for letter in sorted(bands))
+
+        if nato:
+            self.nato_margin(layout, map_item, title, legend, page_w, page_h, margin, strip, map_x, map_w,
+                             scale, spacing, zone, crs, extent, zones, squares, other_zones, reference_text)
+        elif legend:
             heavy_note = ", heavy lines every %s" % SPACING_NAMES[spacing * 10] if spacing < 100000 else ""
             lines = [
                 "Scale %s   |   MGRS grid, %s squares%s" % (scale_text(scale), SPACING_NAMES[spacing], heavy_note),
@@ -772,6 +820,196 @@ class MgrsGridPlugin:
             else:
                 self.message("The PDF could not be saved.", Qgis.MessageLevel.Warning)
         return layout
+
+    # ---------- NATO style: extra grids and the margin ----------
+    def nato_grids(self, map_item, crs, zone, north, extent, scale, spacing, digits):
+        # geographic ticks around the frame, and cyan ticks for any neighbouring UTM zone on the sheet
+        project = QgsProject.instance()
+        Grid = QgsLayoutItemMapGrid
+        side = Grid.BorderSide
+        show = Grid.DisplayMode
+
+        def ticks_only(name, grid_crs, interval, colour, style, tick, annotated, distance=0, size=6):
+            grid = Grid(name, map_item)
+            map_item.grids().addGrid(grid)
+            grid.setCrs(grid_crs)
+            grid.setUnits(Grid.GridUnit.MapUnit)
+            grid.setIntervalX(interval)
+            grid.setIntervalY(interval)
+            grid.setStyle(Grid.GridStyle.FrameAnnotationsOnly)
+            grid.setFrameStyle(style)
+            grid.setFrameWidth(tick)
+            grid.setFramePenSize(0.15)
+            grid.setFramePenColor(colour)
+            grid.setAnnotationEnabled(annotated)
+            if annotated:
+                text_format = QgsTextFormat()
+                text_format.setSize(size)
+                text_format.setColor(colour)
+                grid.setAnnotationTextFormat(text_format)
+                grid.setAnnotationFrameDistance(distance)
+                for edge in (side.Left, side.Right, side.Top, side.Bottom):
+                    grid.setAnnotationPosition(Grid.AnnotationPosition.OutsideMapFrame, edge)
+                # written along the frame on the sides, so that they fit in the margin
+                for edge in (side.Left, side.Right):
+                    grid.setAnnotationDirection(Grid.AnnotationDirection.Vertical, edge)
+                    grid.setAnnotationDisplay(show.LatitudeOnly, edge)
+                for edge in (side.Top, side.Bottom):
+                    grid.setAnnotationDirection(Grid.AnnotationDirection.Horizontal, edge)
+                    grid.setAnnotationDisplay(show.LongitudeOnly, edge)
+            return grid
+
+        # geographic ticks: closer together on large scale sheets
+        if scale >= 150000:
+            minutes = 15
+        elif scale >= 75000:
+            minutes = 10
+        elif scale >= 35000:
+            minutes = 5
+        elif scale >= 15000:
+            minutes = 1
+        else:
+            minutes = 0.5
+        graticule = ticks_only("Geographic ticks", self.wgs, minutes / 60.0, BLACK,
+                               Grid.FrameStyle.InteriorExteriorTicks, 1.2, True, 5.0, 6)
+        if minutes < 1:
+            graticule.setAnnotationFormat(Grid.AnnotationFormat.DegreeMinuteSecond)
+        else:
+            graticule.setAnnotationFormat(Grid.AnnotationFormat.DegreeMinute)
+        graticule.setAnnotationPrecision(0)
+
+        # which other UTM zones does the sheet reach into?
+        to_wgs = QgsCoordinateTransform(crs, self.wgs, project)
+        others = []
+        for fx in (0.0, 0.5, 1.0):
+            for fy in (0.0, 0.5, 1.0):
+                point = to_wgs.transform(QgsPointXY(extent.xMinimum() + fx * extent.width(),
+                                                    extent.yMinimum() + fy * extent.height()))
+                other = zone_at(point.x(), point.y())
+                if other != zone and other not in others:
+                    others.append(other)
+        if digits == 0:
+            return others      # no neighbour ticks on a sheet of 100 km squares
+        expression = "lpad(to_string(to_int(floor((@grid_number %% 100000) / %d))), %d, '0')" % (spacing, digits)
+        for other in others:
+            other_crs = utm_crs(other, north)
+            ticks_only("Zone %d ticks" % other, other_crs, spacing, CYAN, Grid.FrameStyle.ExteriorTicks, 1.0, False)
+            numbered = ticks_only("Zone %d numbered ticks" % other, other_crs, spacing * 5, CYAN,
+                                  Grid.FrameStyle.ExteriorTicks, 1.8, True, 8.2, 6)
+            numbered.setAnnotationFormat(Grid.AnnotationFormat.CustomFormat)
+            numbered.setAnnotationExpression(expression)
+        return others
+
+    def nato_margin(self, layout, map_item, title, legend, page_w, page_h, margin, strip, map_x, map_w,
+                    scale, spacing, zone, crs, extent, zones, squares, other_zones, reference_text):
+        # sheet name on top; notes, bar scales, grid reference box, datum banner and north diagram below
+        project = QgsProject.instance()
+        centre_align = Qt.AlignmentFlag.AlignHCenter
+        self.layout_label(layout, title.upper(), map_x, margin, map_w, 7, 13, True, BLACK, centre_align)
+        if not legend:
+            return
+        x0 = margin + 2
+        width = page_w - 2 * margin - 4
+        y0 = page_h - margin - strip
+        to_wgs = QgsCoordinateTransform(crs, self.wgs, project)
+
+        # grid convergence at the middle of the sheet: the direction of true north in the grid
+        middle = extent.center()
+        here = to_wgs.transform(middle)
+        up = QgsCoordinateTransform(self.wgs, crs, project).transform(QgsPointXY(here.x(), here.y() + 0.01))
+        convergence = math.degrees(math.atan2(up.x() - middle.x(), up.y() - middle.y()))
+        if abs(convergence) < 0.005:
+            convergence_note = "GRID NORTH AND TRUE NORTH COINCIDE AT SHEET CENTRE"
+        else:
+            convergence_note = ("GRID CONVERGENCE AT SHEET CENTRE: %.2f°, TRUE NORTH %s OF GRID NORTH"
+                                % (abs(convergence), "EAST" if convergence > 0 else "WEST"))
+
+        interval = {100: "100 METER", 1000: "1,000 METER", 10000: "10,000 METER", 100000: "100,000 METER"}[spacing]
+        grid_note = "GRID: %s UTM ZONE %d (BLACK NUMBERED LINES)" % (interval, zone)
+        for other in other_zones:
+            grid_note += "\n          %s UTM ZONE %d (BLUE NUMBERED TICKS)" % (interval, other)
+        south_west = to_wgs.transform(QgsPointXY(extent.xMinimum(), extent.yMinimum()))
+        north_east = to_wgs.transform(QgsPointXY(extent.xMaximum(), extent.yMaximum()))
+        notes = [
+            "ELLIPSOID: WGS 84",
+            grid_note,
+            "PROJECTION: TRANSVERSE MERCATOR",
+            "HORIZONTAL DATUM: WGS 84",
+            "GRID ZONE DESIGNATION: %s" % zones,
+            "100,000 M SQUARE IDENTIFICATION: %s" % ", ".join(squares),
+            convergence_note,
+            "SHEET CORNERS: SW %s, NE %s" % (degrees_minutes(south_west.y(), south_west.x()),
+                                             degrees_minutes(north_east.y(), north_east.x())),
+        ]
+        self.layout_label(layout, "\n".join(notes), x0, y0, width * 0.31, strip, 6, False, BLACK)
+
+        # scale note above three bar scales that start at the same place
+        scale_note = "SCALE 1:" + "{:,}".format(int(round(scale)))
+        self.layout_label(layout, scale_note, x0 + width * 0.33, y0, width * 0.27, 5, 9, True, BLACK)
+        metres = nice_floor(0.02 * scale)
+        if metres >= 1000:
+            bars = [(Qgis.DistanceUnit.Kilometers, metres / 1000.0, "KILOMETERS")]
+        else:
+            bars = [(Qgis.DistanceUnit.Meters, metres, "METERS")]
+        bars.append((Qgis.DistanceUnit.Miles, nice_floor(0.02 * scale / 1609.344), "STATUTE MILES"))
+        bars.append((Qgis.DistanceUnit.NauticalMiles, nice_floor(0.02 * scale / 1852.0), "NAUTICAL MILES"))
+        bar_format = QgsTextFormat()
+        bar_format.setSize(6)
+        bar_format.setColor(BLACK)
+        for row, (unit, per_segment, label) in enumerate(bars):
+            bar = QgsLayoutItemScaleBar(layout)
+            bar.setStyle("Single Box")
+            bar.setLinkedMap(map_item)
+            bar.setUnits(unit)
+            bar.setUnitsPerSegment(per_segment)
+            bar.setUnitLabel(label)
+            bar.setNumberOfSegments(2)
+            bar.setNumberOfSegmentsLeft(0)
+            bar.setHeight(1.5)
+            bar.setTextFormat(bar_format)
+            bar.update()
+            layout.addLayoutItem(bar)
+            bar.attemptMove(QgsLayoutPoint(x0 + width * 0.33, y0 + 5.5 + 8 * row, Qgis.LayoutUnit.Millimeters))
+
+        # grid reference box, with the red circle on the map as the worked example
+        box = ["GRID REFERENCE", "GRID ZONE DESIGNATION: %s" % zones,
+               "100,000 M SQUARE: %s" % ", ".join(squares),
+               "READ RIGHT TO THE POINT, THEN UP."]
+        if reference_text:
+            box.append("EXAMPLE, RED CIRCLE ON THE MAP:")
+            box.append(reference_text)
+        box_height = 4 + 2.6 * len(box)
+        self.layout_label(layout, "\n".join(box), x0 + width * 0.66, y0 + 1, width * 0.2, box_height, 6, False,
+                          BLACK, None, True)
+
+        # datum banner, and under it a small diagram of grid north and true north
+        banner_size = 20 if page_w >= 400 else 14
+        self.layout_label(layout, "WGS 84", x0 + width * 0.87, y0, width * 0.13, 8, banner_size, True,
+                          DATUM_BROWN, Qt.AlignmentFlag.AlignRight)
+        base_x = x0 + width * 0.935
+        base_y = y0 + strip - 5
+        length = 11.0
+        pen = QgsLineSymbol.createSimple({"color": "0,0,0,255", "width": "0.15"})
+
+        def prong(angle, name):
+            # a line from the base point, the angle in degrees clockwise from straight up
+            end_x = base_x + length * math.sin(math.radians(angle))
+            end_y = base_y - length * math.cos(math.radians(angle))
+            line = QgsLayoutItemPolyline(QPolygonF([QPointF(base_x, base_y), QPointF(end_x, end_y)]), layout)
+            line.setSymbol(pen.clone())
+            layout.addLayoutItem(line)
+            shift = 3.2 if angle > 0 else (-3.2 if angle < 0 else 0)
+            self.layout_label(layout, name, end_x - 4 + shift, end_y - 3.2, 8, 3, 5.5, True, BLACK, centre_align)
+
+        if abs(convergence) < 0.005:
+            prong(0, "GN TN")
+        else:
+            # small angles are opened to 12 degrees so that the two lines and their names stay apart
+            drawn = max(abs(convergence), 12.0) * (1 if convergence > 0 else -1)
+            prong(0, "GN")
+            prong(drawn, "TN")
+        self.layout_label(layout, "NOT TO ANGLE. NO MAGNETIC NORTH.", x0 + width * 0.87, y0 + strip - 4.2,
+                          width * 0.13, 4, 4.5, False, BLACK, centre_align)
 
     # ---------- the grid ----------
     def make_grid(self, spacing=None):

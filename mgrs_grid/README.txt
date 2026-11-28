@@ -50,6 +50,13 @@ point of your own instead, type its MGRS coordinate in the Reference point field
 
 Add the copyright notice of your map data to the layout yourself.
 
+NATO style: tick this option for a sheet laid out after the conventions of the DGIWG
+Defence Topographic Map. It gives black grid lines and numbers on all four sides,
+geographic ticks with latitude and longitude, cyan numbered ticks for a neighbouring
+UTM zone, the sheet name on top, geodetic notes, three bar scales, a grid reference
+box, a WGS 84 banner and a diagram of grid north and true north. It is a style, not a
+conforming product, and it shows no magnetic north.
+
 Notes
 -----
 Coverage is 80 S to 84 N. The polar regions (UPS) are not drawn.

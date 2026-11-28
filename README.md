@@ -14,9 +14,15 @@ The plugin adds four buttons to the QGIS toolbar.
 
 **MGRS print layout** builds a print layout of the current view with the grid. You choose the paper size, orientation, scale, square size and resolution. An optional legend gives the scale, a scale bar, the grid zone designation, the 100 km squares on the sheet, the coordinate system and a marked reference point with its full coordinate.
 
+### NATO style
+
+Tick "NATO style" in the print options to get a sheet laid out after the conventions of the DGIWG Defence Topographic Map (DTM50). The grid lines and numbers are black, the grid numbers appear on all four sides, and geographic ticks with latitude and longitude run around the frame. If the sheet reaches into a neighbouring UTM zone, that zone is shown as cyan numbered ticks outside the frame. The margin carries the sheet name on top and, below the map, geodetic notes, the scale with bar scales in kilometres, statute miles and nautical miles, a grid reference box, a WGS 84 banner and a small diagram of grid north and true north with the grid convergence.
+
+This is a style, not a conforming DTM50 product. The sheet lines, paper sizes, typeface and symbol set of the standard are not reproduced, and the diagram has no magnetic north, because QGIS has no magnetic field model.
+
 ## Installation
 
-Download the latest zip file from the [dist](dist) folder of this repository; the current one is [mgrs_grid_1.5.1.zip](dist/mgrs_grid_1.5.1.zip). In QGIS, open Plugins > Manage and Install Plugins > Install from ZIP, select the file and press Install Plugin.
+Download the latest zip file from the [dist](dist) folder of this repository; the current one is [mgrs_grid_1.6.0.zip](dist/mgrs_grid_1.6.0.zip). In QGIS, open Plugins > Manage and Install Plugins > Install from ZIP, select the file and press Install Plugin.
 
 The plugin needs QGIS 3.40 or newer and nothing else. It works in QGIS 3 and in QGIS 4, and has been tested on QGIS 3.44 and QGIS 4.0.
 
