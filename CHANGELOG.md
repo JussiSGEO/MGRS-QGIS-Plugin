@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.1
+- Fixed: in QGIS 4 every redraw of the grid added another empty "MGRS grid" group to the layer list.
+- "Remove the grid" now removes the group as well.
+
 ## 1.5
 - Code tidied for the QGIS plugin repository: enum references written in the fully scoped form that Qt 6 and QGIS 4 require, and a clean result from the Bandit, detect-secrets and Flake8 checks.
 - Works in QGIS 4 as well as QGIS 3; tested on QGIS 3.44 and QGIS 4.0. The minimum QGIS version is now 3.40.

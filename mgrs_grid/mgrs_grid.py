@@ -397,6 +397,12 @@ class MgrsGridPlugin:
     def remove_grid(self):
         self.active = False
         self.remove_layers()
+        # take the empty group away as well
+        root = QgsProject.instance().layerTreeRoot()
+        group = root.findGroup(GROUP_NAME)
+        while group is not None and len(group.children()) == 0:
+            root.removeChildNode(group)
+            group = root.findGroup(GROUP_NAME)
         self.iface.mapCanvas().refresh()
 
     # kept so that older calls still work
@@ -812,7 +818,10 @@ class MgrsGridPlugin:
 
         self.remove_layers()
         root = project.layerTreeRoot()
-        group = root.findGroup(GROUP_NAME) or root.insertGroup(0, GROUP_NAME)
+        # an empty group counts as false in QGIS 4, so test for None and not for truth
+        group = root.findGroup(GROUP_NAME)
+        if group is None:
+            group = root.insertGroup(0, GROUP_NAME)
         count = 0
         for job in jobs:
             cells = self.build_cells(spacing, *job)
