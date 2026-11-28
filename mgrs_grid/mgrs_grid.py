@@ -13,6 +13,7 @@
 #
 # MGRS Grid: draws an MGRS grid for the current map view,
 # with easting labels along the top edge and northing labels along the left edge.
+import datetime
 import math
 import os
 import re
@@ -24,6 +25,8 @@ from qgis.PyQt.QtWidgets import (
     QFormLayout, QInputDialog, QLineEdit, QMenu, QToolButton,
 )
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand, QgsVertexMarker
+
+from .wmm import WMM_NAME, WMM_VALID_UNTIL, decimal_year, declination
 from qgis.core import (
     Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsDistanceArea,
     QgsFeature, QgsFillSymbol, QgsGeometry, QgsLayoutExporter, QgsLayoutItemLabel, QgsLayoutItemMap,
@@ -181,6 +184,15 @@ def degrees_minutes(lat, lon):
     return " ".join(parts)
 
 
+MONTHS = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER",
+          "NOVEMBER", "DECEMBER"]
+
+
+def east_west(angle):
+    # 9.87 becomes "9.9° EAST" and -1.3 becomes "1.3° WEST"
+    return "%.1f° %s" % (abs(angle), "EAST" if angle >= 0 else "WEST")
+
+
 def scale_text(scale):
     # 25000 becomes "1:25 000"
     return "1:" + "{:,}".format(int(round(scale))).replace(",", " ")
@@ -221,6 +233,9 @@ class PrintDialog(QDialog):
         self.reference.setPlaceholderText("Automatic: a grid crossing at the lower left. Or type an MGRS coordinate")
         self.reference.setMinimumWidth(380)
         form.addRow("Reference point", self.reference)
+        self.declination = QLineEdit("")
+        self.declination.setPlaceholderText("Automatic from the World Magnetic Model. Or type degrees, east positive")
+        form.addRow("Magnetic declination", self.declination)
         self.nato = QCheckBox("NATO style: black grid, numbers on all sides, geographic ticks, three bar scales")
         form.addRow("", self.nato)
         self.pdf = QCheckBox("Also save the map as a PDF file")
@@ -544,7 +559,7 @@ class MgrsGridPlugin:
         layout = self.build_layout(dialog.title.text(), dialog.paper.currentText(),
                                    dialog.orientation.currentText() == "Landscape", dialog.chosen_scale(),
                                    dialog.chosen_spacing(), dialog.chosen_dpi(), dialog.legend.isChecked(), pdf_path,
-                                   dialog.reference.text(), dialog.nato.isChecked())
+                                   dialog.reference.text(), dialog.nato.isChecked(), dialog.declination.text())
         if layout is not None:
             self.iface.openLayoutDesigner(layout)
 
@@ -572,7 +587,7 @@ class MgrsGridPlugin:
         return label
 
     def build_layout(self, title, paper, landscape, scale, spacing, dpi, legend, pdf_path=None, reference="",
-                     nato=False):
+                     nato=False, declination_text=""):
         # scale None fits the current view; spacing None picks the square size from the scale
         project = QgsProject.instance()
         canvas = self.iface.mapCanvas()
@@ -604,11 +619,11 @@ class MgrsGridPlugin:
             # grid numbers on all four sides with geographic values outside them, and a title band on top
             room_left = room_right = room_top = room_bottom = 12
             title_band = 8
-            strip = 30 if legend else 0
+            strip = 34 if legend else 0
         else:
             room_left, room_top, room_right, room_bottom = 7, 5, 0, 0
             title_band = 0
-            strip = 19 if legend else 0
+            strip = 22 if legend else 0
         gap = 2 if legend else 0
         map_x = margin + room_left
         map_y = margin + title_band + room_top
@@ -630,6 +645,34 @@ class MgrsGridPlugin:
         half_w = map_w / 1000.0 * scale / 2
         half_h = map_h / 1000.0 * scale / 2
         extent = QgsRectangle(middle.x() - half_w, middle.y() - half_h, middle.x() + half_w, middle.y() + half_h)
+
+        # the three norths at the middle of the sheet. Angles are clockwise, so east is positive.
+        to_wgs = QgsCoordinateTransform(crs, self.wgs, project)
+        here = to_wgs.transform(extent.center())
+        up = QgsCoordinateTransform(self.wgs, crs, project).transform(QgsPointXY(here.x(), here.y() + 0.01))
+        # true north seen from grid north
+        convergence = math.degrees(math.atan2(up.x() - extent.center().x(), up.y() - extent.center().y()))
+        today = datetime.date.today()
+        if declination_text.strip():
+            try:
+                magnetic = float(declination_text.replace(",", ".").replace("°", "").strip())
+            except ValueError:
+                self.message("Magnetic declination: type a number of degrees, east positive, or leave it empty.",
+                             Qgis.MessageLevel.Warning)
+                return None
+            yearly = None
+            magnetic_source = "ENTERED BY HAND"
+        else:
+            year = decimal_year(today)
+            # magnetic north seen from true north, and how much that changes in a year
+            magnetic = declination(here.y(), here.x(), year)
+            yearly = declination(here.y(), here.x(), year + 1) - magnetic
+            magnetic_source = "%s, %s %d" % (WMM_NAME, MONTHS[today.month - 1], today.year)
+            if year >= WMM_VALID_UNTIL:
+                magnetic_source += ", MODEL OUT OF DATE"
+                self.message("The magnetic model in this plugin has expired. Check the declination or type it in.",
+                             Qgis.MessageLevel.Warning)
+        north_info = (convergence, magnetic, yearly, magnetic_source)
 
         map_item = QgsLayoutItemMap(layout)
         map_item.attemptSetSceneRect(QRectF(map_x, map_y, map_w, map_h))
@@ -740,7 +783,6 @@ class MgrsGridPlugin:
                 self.message("The reference point is outside the sheet, so it was left out.", Qgis.MessageLevel.Warning)
 
         # which grid zone and 100 km squares the sheet covers
-        to_wgs = QgsCoordinateTransform(crs, self.wgs, project)
         squares = []
         bands = []
         e = math.floor(extent.xMinimum() / 100000) * 100000
@@ -761,7 +803,8 @@ class MgrsGridPlugin:
 
         if nato:
             self.nato_margin(layout, map_item, title, legend, page_w, page_h, margin, strip, map_x, map_w,
-                             scale, spacing, zone, crs, extent, zones, squares, other_zones, reference_text)
+                             scale, spacing, zone, crs, extent, zones, squares, other_zones, reference_text,
+                             north_info)
         elif legend:
             heavy_note = ", heavy lines every %s" % SPACING_NAMES[spacing * 10] if spacing < 100000 else ""
             lines = [
@@ -772,6 +815,10 @@ class MgrsGridPlugin:
             ]
             if reference_text:
                 lines.append("%s: %s" % (reference_note, reference_text))
+            grid_magnetic = convergence + magnetic
+            lines.append("Magnetic declination %s (%s)   |   Magnetic north is %s of grid north"
+                         % (east_west(magnetic).lower(), magnetic_source.title().replace("Wmm", "WMM"),
+                            east_west(grid_magnetic).lower()))
             strip_y = page_h - margin - strip
             self.layout_label(layout, title, map_x, strip_y, map_w * 0.6, 6, 13, True)
             self.layout_label(layout, "\n".join(lines), map_x, strip_y + 6, map_w * 0.62, strip - 6, 7.5, False)
@@ -901,7 +948,7 @@ class MgrsGridPlugin:
         return others
 
     def nato_margin(self, layout, map_item, title, legend, page_w, page_h, margin, strip, map_x, map_w,
-                    scale, spacing, zone, crs, extent, zones, squares, other_zones, reference_text):
+                    scale, spacing, zone, crs, extent, zones, squares, other_zones, reference_text, north_info):
         # sheet name on top; notes, bar scales, grid reference box, datum banner and north diagram below
         project = QgsProject.instance()
         centre_align = Qt.AlignmentFlag.AlignHCenter
@@ -913,16 +960,20 @@ class MgrsGridPlugin:
         y0 = page_h - margin - strip
         to_wgs = QgsCoordinateTransform(crs, self.wgs, project)
 
-        # grid convergence at the middle of the sheet: the direction of true north in the grid
-        middle = extent.center()
-        here = to_wgs.transform(middle)
-        up = QgsCoordinateTransform(self.wgs, crs, project).transform(QgsPointXY(here.x(), here.y() + 0.01))
-        convergence = math.degrees(math.atan2(up.x() - middle.x(), up.y() - middle.y()))
+        convergence, magnetic, yearly, magnetic_source = north_info
+        grid_magnetic = convergence + magnetic      # magnetic north seen from grid north
         if abs(convergence) < 0.005:
             convergence_note = "GRID NORTH AND TRUE NORTH COINCIDE AT SHEET CENTRE"
         else:
-            convergence_note = ("GRID CONVERGENCE AT SHEET CENTRE: %.2f°, TRUE NORTH %s OF GRID NORTH"
+            convergence_note = ("GRID CONVERGENCE AT SHEET CENTRE: %.1f°, TRUE NORTH %s OF GRID NORTH"
                                 % (abs(convergence), "EAST" if convergence > 0 else "WEST"))
+        magnetic_note = "MAGNETIC DECLINATION (%s): %s" % (magnetic_source, east_west(magnetic))
+        if yearly is not None:
+            magnetic_note += ", ANNUAL CHANGE %s" % east_west(yearly)
+        angle_note = ("GRID-MAGNETIC ANGLE: %.1f°, MAGNETIC NORTH %s OF GRID NORTH"
+                      % (abs(grid_magnetic), "EAST" if grid_magnetic >= 0 else "WEST"))
+        azimuth_note = ("MAGNETIC TO GRID AZIMUTH: %s %.1f°"
+                        % ("ADD" if grid_magnetic >= 0 else "SUBTRACT", abs(grid_magnetic)))
 
         interval = {100: "100 METER", 1000: "1,000 METER", 10000: "10,000 METER", 100000: "100,000 METER"}[spacing]
         grid_note = "GRID: %s UTM ZONE %d (BLACK NUMBERED LINES)" % (interval, zone)
@@ -938,10 +989,14 @@ class MgrsGridPlugin:
             "GRID ZONE DESIGNATION: %s" % zones,
             "100,000 M SQUARE IDENTIFICATION: %s" % ", ".join(squares),
             convergence_note,
+            magnetic_note,
+            angle_note,
+            azimuth_note,
             "SHEET CORNERS: SW %s, NE %s" % (degrees_minutes(south_west.y(), south_west.x()),
                                              degrees_minutes(north_east.y(), north_east.x())),
         ]
-        self.layout_label(layout, "\n".join(notes), x0, y0, width * 0.31, strip, 6, False, BLACK)
+        notes_size = 6 if width >= 280 else 5
+        self.layout_label(layout, "\n".join(notes), x0, y0, width * 0.31, strip, notes_size, False, BLACK)
 
         # scale note above three bar scales that start at the same place
         scale_note = "SCALE 1:" + "{:,}".format(int(round(scale)))
@@ -982,7 +1037,7 @@ class MgrsGridPlugin:
         self.layout_label(layout, "\n".join(box), x0 + width * 0.66, y0 + 1, width * 0.2, box_height, 6, False,
                           BLACK, None, True)
 
-        # datum banner, and under it a small diagram of grid north and true north
+        # datum banner, and under it a small diagram of grid, true and magnetic north
         banner_size = 20 if page_w >= 400 else 14
         self.layout_label(layout, "WGS 84", x0 + width * 0.87, y0, width * 0.13, 8, banner_size, True,
                           DATUM_BROWN, Qt.AlignmentFlag.AlignRight)
@@ -1001,14 +1056,12 @@ class MgrsGridPlugin:
             shift = 3.2 if angle > 0 else (-3.2 if angle < 0 else 0)
             self.layout_label(layout, name, end_x - 4 + shift, end_y - 3.2, 8, 3, 5.5, True, BLACK, centre_align)
 
-        if abs(convergence) < 0.005:
-            prong(0, "GN TN")
-        else:
-            # small angles are opened to 12 degrees so that the two lines and their names stay apart
-            drawn = max(abs(convergence), 12.0) * (1 if convergence > 0 else -1)
-            prong(0, "GN")
-            prong(drawn, "TN")
-        self.layout_label(layout, "NOT TO ANGLE. NO MAGNETIC NORTH.", x0 + width * 0.87, y0 + strip - 4.2,
+        # the three norths in their true order from west to east, spread evenly so that all can be read
+        norths = sorted([(0.0, "GN"), (convergence, "TN"), (grid_magnetic, "MN")])
+        grid_place = [name for angle, name in norths].index("GN")
+        for place, (angle, name) in enumerate(norths):
+            prong((place - grid_place) * 16, name)
+        self.layout_label(layout, "NOT TO ANGLE", x0 + width * 0.87, y0 + strip - 4.2,
                           width * 0.13, 4, 4.5, False, BLACK, centre_align)
 
     # ---------- the grid ----------

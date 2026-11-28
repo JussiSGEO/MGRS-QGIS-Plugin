@@ -16,13 +16,19 @@ The plugin adds four buttons to the QGIS toolbar.
 
 ### NATO style
 
-Tick "NATO style" in the print options to get a sheet laid out after the conventions of the DGIWG Defence Topographic Map (DTM50). The grid lines and numbers are black, the grid numbers appear on all four sides, and geographic ticks with latitude and longitude run around the frame. If the sheet reaches into a neighbouring UTM zone, that zone is shown as cyan numbered ticks outside the frame. The margin carries the sheet name on top and, below the map, geodetic notes, the scale with bar scales in kilometres, statute miles and nautical miles, a grid reference box, a WGS 84 banner and a small diagram of grid north and true north with the grid convergence.
+Tick "NATO style" in the print options to get a sheet laid out after the conventions of the DGIWG Defence Topographic Map (DTM50). The grid lines and numbers are black, the grid numbers appear on all four sides, and geographic ticks with latitude and longitude run around the frame. If the sheet reaches into a neighbouring UTM zone, that zone is shown as cyan numbered ticks outside the frame. The margin carries the sheet name on top and, below the map, geodetic notes, the scale with bar scales in kilometres, statute miles and nautical miles, a grid reference box, a WGS 84 banner and a small diagram of grid, true and magnetic north.
 
-This is a style, not a conforming DTM50 product. The sheet lines, paper sizes, typeface and symbol set of the standard are not reproduced, and the diagram has no magnetic north, because QGIS has no magnetic field model.
+This is a style, not a conforming DTM50 product. The sheet lines, paper sizes, typeface and symbol set of the standard are not reproduced, and the north diagram shows the order of the three norths but is not drawn to angle.
+
+### Magnetic declination
+
+Every print layout states the magnetic declination at the middle of the sheet for the current date. The plugin calculates it with the World Magnetic Model, WMM2025, which is produced by the US National Centers for Environmental Information and the British Geological Survey and is valid until the end of 2029. The NATO style also gives the annual change, the grid-magnetic angle and the rule for converting a magnetic azimuth to a grid azimuth. If you prefer a value from another source, type it into the Magnetic declination field in degrees, east positive.
+
+The model describes the main field of the Earth. Local magnetic anomalies, which can be strong over iron-rich bedrock, are not included.
 
 ## Installation
 
-Download the latest zip file from the [dist](dist) folder of this repository; the current one is [mgrs_grid_1.6.0.zip](dist/mgrs_grid_1.6.0.zip). In QGIS, open Plugins > Manage and Install Plugins > Install from ZIP, select the file and press Install Plugin.
+Download the latest zip file from the [dist](dist) folder of this repository; the current one is [mgrs_grid_1.7.0.zip](dist/mgrs_grid_1.7.0.zip). In QGIS, open Plugins > Manage and Install Plugins > Install from ZIP, select the file and press Install Plugin.
 
 The plugin needs QGIS 3.40 or newer and nothing else. It works in QGIS 3 and in QGIS 4, and has been tested on QGIS 3.44 and QGIS 4.0.
 

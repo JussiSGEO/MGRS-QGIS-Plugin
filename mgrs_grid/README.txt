@@ -54,8 +54,13 @@ NATO style: tick this option for a sheet laid out after the conventions of the D
 Defence Topographic Map. It gives black grid lines and numbers on all four sides,
 geographic ticks with latitude and longitude, cyan numbered ticks for a neighbouring
 UTM zone, the sheet name on top, geodetic notes, three bar scales, a grid reference
-box, a WGS 84 banner and a diagram of grid north and true north. It is a style, not a
-conforming product, and it shows no magnetic north.
+box, a WGS 84 banner and a diagram of grid, true and magnetic north. It is a style,
+not a conforming product, and the diagram is not drawn to angle.
+
+Magnetic declination: every layout states the declination at the middle of the sheet
+for the current date, calculated with the World Magnetic Model (WMM2025, valid until
+the end of 2029). To use a value from another source, type it into the Magnetic
+declination field in degrees, east positive. Local magnetic anomalies are not included.
 
 Notes
 -----

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.0
+- The print layout now states the magnetic declination, calculated with the World Magnetic Model (WMM2025) for the middle of the sheet and the current date.
+- The NATO style gives the declination with its annual change, the grid-magnetic angle and the rule for converting a magnetic azimuth to a grid azimuth, and its north diagram shows grid, true and magnetic north.
+- A declination can be typed in by hand instead.
+
 ## 1.6.0
 - New NATO style option for the print layout, following the layout conventions of the DGIWG Defence Topographic Map (DTM50): black grid lines and numbers, grid numbers on all four sides, geographic ticks with latitude and longitude, cyan numbered ticks for a neighbouring UTM zone, three bar scales, geodetic notes, a grid reference box, a WGS 84 banner and a grid north and true north diagram.
 - The plugin metadata now carries the changelog.
